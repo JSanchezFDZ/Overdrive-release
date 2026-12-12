@@ -33,9 +33,11 @@ data class Detection(
  * Model-agnostic across the Ultralytics family: init() probes the loaded
  * asset's tensors and routes to the matching parser — legacy raw-anchor
  * heads ([1,4+C,N], host NMS; yolo11n) or end-to-end NMS-free heads
- * ([1,D,6]; YOLO26). Shipped asset: yolo26n dynamic-range-quantized
- * (INT8 weights / float activations — full-integer quantization breaks
- * the e2e decode head, see dev/export_yolo26_int8.py VALIDATED FINDINGS).
+ * ([1,D,6]; YOLO26). Input dims are probed per-axis too, so square and
+ * rectangular exports both work. Shipped asset: yolo26n 640×480,
+ * dynamic-range-quantized (INT8 weights / float activations — full-integer
+ * quantization breaks the e2e decode head, see dev/export_yolo26_int8.py
+ * VALIDATED FINDINGS).
  *
  * **Why CPU and not GPU on this hardware.** The Snapdragon 662 / Adreno 610
  * is a unified-memory SoC: the H.265 hardware encoder, the Adreno GPU's
@@ -137,10 +139,12 @@ class YoloDetector(private val context: Context) {
         "models/yolo26n.tflite",
         "models/yolo11n.tflite",
     )
-    // Probed from input tensor 0 in init() (Ultralytics NHWC [1,H,W,3]);
-    // 640 is the shipped asset's value and the fallback if the shape is
-    // unavailable. Square-enforced in init().
-    private var inputSize = 640
+    // Probed from input tensor 0 in init() (Ultralytics NHWC [1,H,W,3]).
+    // The shipped asset is 640×480 (W×H); 640×640 is the fallback if the
+    // shape is unavailable. Every scale below derives from BOTH axes, so a
+    // rectangular export never skews coordinates.
+    private var inputWidth = 640
+    private var inputHeight = 640
 
     // INT8 / FP32 model auto-detection. The Android side stays compatible
     // with both yolo11n.tflite variants (FP32 default, INT8 produced by
@@ -192,10 +196,10 @@ class YoloDetector(private val context: Context) {
     // FP32 normalization is handled separately without per-call tensor allocation.
     private var imageProcessor: ImageProcessor? = null
 
-    // Non-square crops (the 320×240 mosaic quadrant) are letterboxed instead of
-    // stretched to square; the 4:3→1:1 stretch made painted pillars read as people.
-    // Square crops never touch these. Cached per crop size; guarded by interpLock.
-    private class LetterboxGeometry(val padX: Float, val padY: Float, val contentW: Int, val contentH: Int)
+    // Non-square crops (the 320×240 mosaic quadrant) are letterboxed into
+    // the model's input canvas with aspect preserved and grey padding; boxes
+    // are returned in the crop's own pixel space either way. Cached per
+    // crop size; guarded by interpLock.
     private var normalizedInput: NormalizedRgbInput? = null
     private var letterboxProcessor: ImageProcessor? = null
     private var letterboxGeom: LetterboxGeometry? = null
@@ -317,16 +321,18 @@ class YoloDetector(private val context: Context) {
                 outputZeroPoint = q.zeroPoint
             }
 
-            // Probe the model's INPUT size instead of assuming 640. Ultralytics
-            // TFLite exports are NHWC [1, H, W, 3]; the pipeline assumes a square
-            // input (single scale factor per axis derived from inputSize), so a
-            // non-square export is rejected loudly rather than silently skewing
-            // every box. With the shipped 640×640 asset this is a no-op.
+            // Probe the model's INPUT size instead of assuming 640×640.
+            // Ultralytics TFLite exports are NHWC [1, H, W, 3]. Square AND
+            // rectangular exports are supported: every consumer below derives
+            // its scale from (inputWidth, inputHeight), so a non-square
+            // export cannot silently skew coordinates. (Square-only was the
+            // pre-1b stance; the shipped asset is now 640×480.)
             val inShape = inputTensor.shape()
-            if (inShape.size == 4 && inShape[1] == inShape[2] && inShape[1] > 0) {
-                inputSize = inShape[1]
-            } else if (inShape.size == 4 && inShape[1] != inShape[2]) {
-                logger.error("Unsupported non-square model input ${inShape.contentToString()} — refusing to init")
+            if (inShape.size == 4 && inShape[1] > 0 && inShape[2] > 0) {
+                inputHeight = inShape[1]
+                inputWidth = inShape[2]
+            } else {
+                logger.error("Unsupported model input shape ${inShape.contentToString()} — refusing to init")
                 interpreter?.close()
                 interpreter = null
                 return false
@@ -359,7 +365,7 @@ class YoloDetector(private val context: Context) {
             // uses a reusable direct buffer instead of NormalizeOp's new tensors.
             inputImageBuffer = TensorImage(DataType.UINT8)
             imageProcessor = ImageProcessor.Builder()
-                .add(ResizeOp(inputSize, inputSize, ResizeOp.ResizeMethod.BILINEAR))
+                .add(ResizeOp(inputHeight, inputWidth, ResizeOp.ResizeMethod.BILINEAR))
                 .build()
             normalizedInput = null
             letterboxBytes = null
@@ -384,7 +390,7 @@ class YoloDetector(private val context: Context) {
                        else "MIXED($inputDtype/$outputDtype)"
             val layout = if (outputIsEndToEnd) "END2END[$e2eMaxDet,6]"
                          else "LEGACY[$legacyNumChannels,$legacyNumBoxes]+hostNMS"
-            logger.info("CPU XNNPACK initialized (${DaemonThreads.INFERENCE_THREADS} interpreter thread, $mode model, $layout, in=${inputSize}x$inputSize, " +
+            logger.info("CPU XNNPACK initialized (${DaemonThreads.INFERENCE_THREADS} interpreter thread, $mode model, $layout, in=${inputWidth}x${inputHeight}, " +
                     (if (outputIsQuantized) "outScale=$outputScale outZp=$outputZeroPoint, " else "") +
                     "encoder-isolated via nice gradient)")
 
@@ -454,8 +460,8 @@ class YoloDetector(private val context: Context) {
             val interp = interpreter ?: return emptyList()
 
             val geom = if (width != height) letterboxGeometry(width, height) else null
-            val modelInput = if (!inputIsQuantized && width == inputSize && height == inputSize
-                    && processedData.size == inputSize * inputSize * 3) {
+            val modelInput = if (!inputIsQuantized && width == inputWidth && height == inputHeight
+                    && processedData.size == inputWidth * inputHeight * 3) {
                 // An opaque RGB image already at model resolution needs no
                 // Bitmap round-trip or identity resize (the foveated crop path).
                 floatInput().prepare(processedData)
@@ -570,21 +576,17 @@ class YoloDetector(private val context: Context) {
         }
     }
 
-    /** Aspect-preserving fit of a non-square crop into the square input, cached per crop size. */
+    /** Aspect-preserving fit of a non-square crop into the model input canvas, cached per crop size. */
     private fun letterboxGeometry(width: Int, height: Int): LetterboxGeometry {
         val cached = letterboxGeom
         if (cached != null && letterboxSrcW == width && letterboxSrcH == height) return cached
-        val scale = minOf(inputSize.toFloat() / width, inputSize.toFloat() / height)
-        val contentW = Math.round(width * scale).coerceIn(1, inputSize)
-        val contentH = Math.round(height * scale).coerceIn(1, inputSize)
-        val geom = LetterboxGeometry(
-            ((inputSize - contentW) / 2).toFloat(), ((inputSize - contentH) / 2).toFloat(), contentW, contentH)
+        val geom = LetterboxGeometry.fit(width, height, inputWidth, inputHeight)
         letterboxProcessor = ImageProcessor.Builder()
-            .add(ResizeOp(contentH, contentW, ResizeOp.ResizeMethod.BILINEAR))
+            .add(ResizeOp(geom.contentH, geom.contentW, ResizeOp.ResizeMethod.BILINEAR))
             .build()
-        letterboxBytes = ByteArray(inputSize * inputSize * 3).also { it.fill(LETTERBOX_PAD) }
+        letterboxBytes = ByteArray(inputWidth * inputHeight * 3).also { it.fill(LETTERBOX_PAD) }
         if (inputIsQuantized) {
-            letterboxBuffer = TensorBuffer.createFixedSize(intArrayOf(inputSize, inputSize, 3), DataType.UINT8)
+            letterboxBuffer = TensorBuffer.createFixedSize(intArrayOf(inputHeight, inputWidth, 3), DataType.UINT8)
             letterboxImage = TensorImage(DataType.UINT8)
         }
         letterboxSrcW = width
@@ -602,7 +604,7 @@ class YoloDetector(private val context: Context) {
         val padX = geom.padX.toInt()
         val padY = geom.padY.toInt()
         for (row in 0 until geom.contentH) {
-            resized.get(canvas, ((padY + row) * inputSize + padX) * 3, rowBytes)
+            resized.get(canvas, ((padY + row) * inputWidth + padX) * 3, rowBytes)
         }
         if (!inputIsQuantized) return floatInput().prepare(canvas)
         val buf = letterboxBuffer!!
@@ -616,7 +618,7 @@ class YoloDetector(private val context: Context) {
     private fun floatInput(): NormalizedRgbInput {
         val cached = normalizedInput
         if (cached != null) return cached
-        return NormalizedRgbInput(inputSize * inputSize * 3).also { normalizedInput = it }
+        return NormalizedRgbInput(inputWidth * inputHeight * 3).also { normalizedInput = it }
     }
     
     /**
@@ -643,14 +645,14 @@ class YoloDetector(private val context: Context) {
         val numBoxes = legacyNumBoxes
         val numClasses = legacyNumChannels - 4
 
-        val scaleX = imgWidth.toFloat() / (geom?.contentW ?: inputSize)
-        val scaleY = imgHeight.toFloat() / (geom?.contentH ?: inputSize)
+        val scaleX = imgWidth.toFloat() / (geom?.contentW ?: inputWidth)
+        val scaleY = imgHeight.toFloat() / (geom?.contentH ?: inputHeight)
 
         // Size-gate reference frame.
         //
         // The `/2` here dated from when this method was handed the FULL 2×2 mosaic
         // and had to derive one quadrant's dims from it. The surveillance caller
-        // now passes a SINGLE crop — either a 320×240 mosaic quadrant or a 640×640
+        // now passes a SINGLE crop — either a 320×240 mosaic quadrant or a 640×480
         // foveated window — so halving produced a reference of 160×120 (confirmed
         // on-device: "quad=160x120" in the raw-funnel diagnostic). Every relative
         // size was therefore computed against half the true extent, i.e. DOUBLED,
@@ -780,25 +782,21 @@ class YoloDetector(private val context: Context) {
             if ((wantedMask and (1L shl bestClass)) == 0L) { rejUnwanted++; continue }
 
             // Convert to image coordinates
-            val cxPx = cx * inputSize
-            val cyPx = cy * inputSize
-            val wPx = w * inputSize
-            val hPx = h * inputSize
+            val cxPx = cx * inputWidth
+            val cyPx = cy * inputHeight
+            val wPx = w * inputWidth
+            val hPx = h * inputHeight
 
             val objX: Int
             val objY: Int
             val objW: Int
             val objH: Int
             if (geom != null) {
-                // Letterboxed: clip to the content box, then shift out the padding.
-                val bx1 = (cxPx - wPx / 2).coerceIn(geom.padX, geom.padX + geom.contentW) - geom.padX
-                val bx2 = (cxPx + wPx / 2).coerceIn(geom.padX, geom.padX + geom.contentW) - geom.padX
-                val by1 = (cyPx - hPx / 2).coerceIn(geom.padY, geom.padY + geom.contentH) - geom.padY
-                val by2 = (cyPx + hPx / 2).coerceIn(geom.padY, geom.padY + geom.contentH) - geom.padY
-                objX = (bx1 * scaleX).toInt().coerceIn(0, imgWidth)
-                objY = (by1 * scaleY).toInt().coerceIn(0, imgHeight)
-                objW = ((bx2 - bx1) * scaleX).toInt().coerceIn(0, imgWidth - objX)
-                objH = ((by2 - by1) * scaleY).toInt().coerceIn(0, imgHeight - objY)
+                // Letterboxed: clip to the content box, shift out the padding,
+                // scale to the crop (shared, unit-tested helper).
+                val p = geom.mapBox(cxPx - wPx / 2, cyPx - hPx / 2, cxPx + wPx / 2, cyPx + hPx / 2,
+                                    imgWidth, imgHeight)
+                objX = p[0]; objY = p[1]; objW = p[2]; objH = p[3]
             } else {
                 objX = ((cxPx - wPx / 2) * scaleX).toInt().coerceIn(0, imgWidth)
                 objY = ((cyPx - hPx / 2) * scaleY).toInt().coerceIn(0, imgHeight)
@@ -906,8 +904,8 @@ class YoloDetector(private val context: Context) {
         minRelativeHeight: Float
     ): List<Detection> {
 
-        val scaleX = imgWidth.toFloat() / (geom?.contentW ?: inputSize)
-        val scaleY = imgHeight.toFloat() / (geom?.contentH ?: inputSize)
+        val scaleX = imgWidth.toFloat() / (geom?.contentW ?: inputWidth)
+        val scaleY = imgHeight.toFloat() / (geom?.contentH ?: inputHeight)
 
         // Size-gate reference frame: the crop IS the reference frame — see the
         // rationale block in parseOutput (the /2 mosaic-era bug).
@@ -987,21 +985,24 @@ class YoloDetector(private val context: Context) {
             // Normalized tensor ⇒ scale to input pixels first so both
             // branches share the crop-scale below (per-tensor verdict).
             if (!tensorIsPixelUnits) {
-                x1 *= inputSize; y1 *= inputSize
-                x2 *= inputSize; y2 *= inputSize
+                x1 *= inputWidth; y1 *= inputHeight
+                x2 *= inputWidth; y2 *= inputHeight
             }
+            val objX: Int
+            val objY: Int
+            val objW: Int
+            val objH: Int
             if (geom != null) {
-                // Letterboxed: clip to the content box, then shift out the padding.
-                x1 = x1.coerceIn(geom.padX, geom.padX + geom.contentW) - geom.padX
-                x2 = x2.coerceIn(geom.padX, geom.padX + geom.contentW) - geom.padX
-                y1 = y1.coerceIn(geom.padY, geom.padY + geom.contentH) - geom.padY
-                y2 = y2.coerceIn(geom.padY, geom.padY + geom.contentH) - geom.padY
+                // Letterboxed: clip to the content box, shift out the padding,
+                // scale to the crop (shared, unit-tested helper).
+                val p = geom.mapBox(x1, y1, x2, y2, imgWidth, imgHeight)
+                objX = p[0]; objY = p[1]; objW = p[2]; objH = p[3]
+            } else {
+                objX = (x1 * scaleX).toInt().coerceIn(0, imgWidth)
+                objY = (y1 * scaleY).toInt().coerceIn(0, imgHeight)
+                objW = ((x2 - x1) * scaleX).toInt().coerceIn(0, imgWidth - objX)
+                objH = ((y2 - y1) * scaleY).toInt().coerceIn(0, imgHeight - objY)
             }
-
-            val objX = (x1 * scaleX).toInt().coerceIn(0, imgWidth)
-            val objY = (y1 * scaleY).toInt().coerceIn(0, imgHeight)
-            val objW = ((x2 - x1) * scaleX).toInt().coerceIn(0, imgWidth - objX)
-            val objH = ((y2 - y1) * scaleY).toInt().coerceIn(0, imgHeight - objY)
 
             // Quadrant-relative distance filter — mirrors parseOutput exactly.
             val relH = if (quadrantHeight > 0) objH.toFloat() / quadrantHeight else 0f
@@ -1242,5 +1243,44 @@ class YoloDetector(private val context: Context) {
             letterboxBuffer = null
             letterboxImage = null
         }
+    }
+}
+
+/**
+ * Aspect-preserving letterbox geometry for a (srcW×srcH) crop fitted into a
+ * (dstW×dstH) model canvas, plus the box-coordinate map back into the crop's
+ * own pixel space. Top-level (not nested) so both parsers share one mapping
+ * helper and the math is unit-testable on the JVM — the detector itself needs
+ * a live TFLite asset, this does not.
+ */
+internal class LetterboxGeometry(val padX: Float, val padY: Float, val contentW: Int, val contentH: Int) {
+    companion object {
+        fun fit(srcW: Int, srcH: Int, dstW: Int, dstH: Int): LetterboxGeometry {
+            val scale = minOf(dstW.toFloat() / srcW, dstH.toFloat() / srcH)
+            val contentW = Math.round(srcW * scale).coerceIn(1, dstW)
+            val contentH = Math.round(srcH * scale).coerceIn(1, dstH)
+            return LetterboxGeometry(
+                ((dstW - contentW) / 2).toFloat(), ((dstH - contentH) / 2).toFloat(),
+                contentW, contentH)
+        }
+    }
+
+    /**
+     * Map a model-canvas xyxy box (top-left x1,y1; bottom-right x2,y2; in
+     * model-input pixels) back into the crop's pixel space (imgW×imgH):
+     * clip to the content box, shift out the padding, then scale to the crop.
+     */
+    fun mapBox(x1: Float, y1: Float, x2: Float, y2: Float, imgW: Int, imgH: Int): IntArray {
+        val scaleX = imgW.toFloat() / contentW
+        val scaleY = imgH.toFloat() / contentH
+        val bx1 = x1.coerceIn(padX, padX + contentW) - padX
+        val bx2 = x2.coerceIn(padX, padX + contentW) - padX
+        val by1 = y1.coerceIn(padY, padY + contentH) - padY
+        val by2 = y2.coerceIn(padY, padY + contentH) - padY
+        val objX = (bx1 * scaleX).toInt().coerceIn(0, imgW)
+        val objY = (by1 * scaleY).toInt().coerceIn(0, imgH)
+        val objW = ((bx2 - bx1) * scaleX).toInt().coerceIn(0, imgW - objX)
+        val objH = ((by2 - by1) * scaleY).toInt().coerceIn(0, imgH - objY)
+        return intArrayOf(objX, objY, objW, objH)
     }
 }

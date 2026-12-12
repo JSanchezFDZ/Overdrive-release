@@ -237,7 +237,7 @@ public final class ActorTracker {
      * {@code detections}, boxes affine-mapped into the constant 320×240 quadrant
      * frame — the engine already builds this list for CrossQuadrantTracker).
      *
-     * Rationale: {@code detections} arrive in the crop's NATIVE space (640×640
+     * Rationale: {@code detections} arrive in the crop's NATIVE space (640×480
      * foveated window or 320×240 mosaic). The foveated window is a moving
      * ~160×160 SUB-REGION of the quadrant, so even per-own-dims normalization
      * (audit R3b Ext-8) leaves a ~3× normalized-area step across every
@@ -524,7 +524,7 @@ public final class ActorTracker {
         // First-observation anchor for the everMoved net-displacement test, stored
         // NORMALIZED to [0,1] of the quadrant so the test is scale-invariant: the
         // engine feeds update() bboxes in TWO pixel spaces (mosaic 320×240 and
-        // foveated 640×640) for the SAME persistent track, and a raw-pixel net test
+        // foveated 640×480) for the SAME persistent track, and a raw-pixel net test
         // would cross scales and mis-fire. haveAnchor gates the sentinel.
         boolean haveAnchor = false;
         int anchorQuadrant = -1;   // quadrant the everMoved anchor was captured in
@@ -932,7 +932,7 @@ public final class ActorTracker {
                 // Snapshot the crop dims THIS frame's bbox is in. Without
                 // these, downstream consumers (ThumbnailBuffer, baseline
                 // promotion) can't tell whether to interpret the bbox in
-                // 320×240 mosaic or 640×640 foveated coords.
+                // 320×240 mosaic or 640×480 foveated coords.
                 peakBboxQuadW = quadW;
                 peakBboxQuadH = quadH;
                 peakCamera = newQuadrant;

@@ -1,0 +1,260 @@
+"""Scores the foveated-path arms against the teacher on the foveated dataset.
+
+Arm "today" is the production foveated path: the shipped 640x640 model on the
+640x640 raw window. Arm "cand" is the single-model candidate: the 640x480
+model on the 640x480 window. Teacher boxes (teacher.py: 320x240 crop space,
+side cameras dewarped at native resolution) are mapped back to RAW tile
+space; each arm is scored on the teacher objects whose centre falls inside
+its own window, with the production gates relative to that window (the
+minRelH applies to the crop the detector actually sees).
+
+Also reports the pure window-geometry cost (teacher objects inside the 640x640
+window but outside the 640x480 one) and an exact McNemar test on persons
+inside both windows and passing both arms' size gates, which isolates model
+quality from window geometry.
+
+python3 -I foveated_eval.py --fov DIR --truth teacher.json --today shipped.tflite --cand cand.tflite
+                       [--conf 0.25] [--min-rel-h 0.08] [--iou 0.5] [--out report.json]
+"""
+import argparse
+import json
+import os
+import sys
+import time
+from collections import defaultdict
+from math import comb
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import detector as d  # noqa: E402
+from compare import Tally, best_overlap_conf, match  # noqa: E402
+from foveated import TILE_H, TILE_W  # noqa: E402
+
+GROUPS = (d.GROUP_PERSON, d.GROUP_VEHICLE, d.GROUP_BIKE)
+HEIGHT_BUCKETS = ((0.60, 'very_close'), (0.35, 'close'), (0.15, 'mid'), (0.0, 'far'))
+ARMS = ('today', 'cand')
+WIN_WH = {'today': (640, 640), 'cand': (640, 480)}
+
+
+def height_bucket(det):
+    """Same tiers as compare.py, on the crop-equivalent height (box_h / 960)."""
+    rel = det.h / TILE_H
+    return next(name for floor, name in HEIGHT_BUCKETS if rel >= floor)
+
+
+def det_keys(camera, det, light=None):
+    bucket = height_bucket(det)
+    keys = ('all', f'camera:{camera}', f'height:{bucket}', f'camera:{camera}|height:{bucket}')
+    return keys if light is None else (*keys, f'light:{light}')
+
+
+def luma_bucket(mean_luma):
+    return 'dark' if mean_luma < 60 else 'dim' if mean_luma < 110 else 'bright'
+
+
+def dewarp_coord_lut(quadrant):
+    """(src_y, src_x) coordinate LUTs of the native-resolution side-camera dewarp."""
+    strength = d.DEWARP_STRENGTH[quadrant]
+    if strength <= 0:
+        return None
+    off = d.dewarp_lut(strength, TILE_W, TILE_H)
+    return off // (TILE_W * 3), (off // 3) % TILE_W
+
+
+def truth_to_raw(boxes, quadrant):
+    """teacher.py boxes (320x240 crop space, dewarped sides) -> RAW tile space.
+
+    Crop space scales back to the dewarped native tile by 4; side-camera boxes
+    then map through the dewarp LUT (dewarped -> raw) via their corners, which
+    is exact at the corners and takes the bounding box of the curved image.
+    """
+    out = []
+    lut = dewarp_coord_lut(quadrant)
+    for cls, conf, x, y, w, h in boxes:
+        x1, y1, x2, y2 = x * 4, y * 4, (x + w) * 4, (y + h) * 4
+        if lut is None:
+            rx1, ry1, rx2, ry2 = x1, y1, x2, y2
+        else:
+            src_y, src_x = lut
+            xs, ys = [], []
+            for xx, yy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
+                yy = min(max(int(yy), 0), TILE_H - 1)
+                xx = min(max(int(xx), 0), TILE_W - 1)
+                flat = yy * TILE_W + xx  # dewarp_lut is flat, output-raster order
+                ys.append(int(src_y[flat]))
+                xs.append(int(src_x[flat]))
+            rx1, rx2, ry1, ry2 = min(xs), max(xs), min(ys), max(ys)
+        out.append(d.Detection(cls, conf, int(rx1), int(ry1), int(rx2 - rx1), int(ry2 - ry1)))
+    return out
+
+
+def centre_inside(det, left, top, win_w, win_h):
+    return left <= det.x + det.w / 2 < left + win_w and top <= det.y + det.h / 2 < top + win_h
+
+
+def shifted(dets, dx, dy):
+    return [d.Detection(x.class_id, x.confidence, x.x + dx, x.y + dy, x.w, x.h) for x in dets]
+
+
+def exact_mcnemar(both, today_only, cand_only):
+    """Two-sided exact binomial test on the discordant pairs."""
+    n = today_only + cand_only
+    if n == 0:
+        return None
+    tail = sum(comb(n, k) for k in range(0, min(today_only, cand_only) + 1)) / 2 ** n
+    return round(min(1.0, 2 * tail), 6)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--fov', required=True, help='foveated.py output')
+    parser.add_argument('--truth', required=True, help='teacher.py output')
+    parser.add_argument('--today', required=True)
+    parser.add_argument('--cand', required=True)
+    parser.add_argument('--conf', type=float, default=0.25)
+    parser.add_argument('--min-rel-h', type=float, default=0.08)
+    parser.add_argument('--iou', type=float, default=0.5)
+    parser.add_argument('--out')
+    args = parser.parse_args()
+
+    with open(os.path.join(args.fov, 'index.json')) as f:
+        rows = json.load(f)['samples']
+    with open(args.truth) as f:
+        truth_boxes = json.load(f)['boxes']
+
+    gates = d.GateConfig(conf_threshold=args.conf, min_relative_height=args.min_rel_h,
+                         detect_person=True, detect_car=True, detect_bike=True, detect_animal=False)
+    wanted = d.wanted_class_mask(gates)
+    models = {arm: d.TfliteModel(path) for arm, path in
+              (('today', args.today), ('cand', args.cand))}
+
+    tallies = {arm: defaultdict(Tally) for arm in ARMS}
+    coverage = defaultdict(lambda: {'today': 0, 'cand': 0, 'lost_by_cand': 0})
+    paired = {'both': 0, 'today_only': 0, 'cand_only': 0, 'neither': 0}
+    detections = {arm: {} for arm in ARMS}
+    timings = {arm: [] for arm in ARMS}
+
+    for row in rows:
+        bgr = cv2.imread(os.path.join(args.fov, row['sample']), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise RuntimeError(f'cannot read {row["sample"]}')
+        png = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        truth = [t for t in truth_to_raw(truth_boxes[row['sample']], row['quadrant'])
+                 if t.class_id in wanted]
+        light = luma_bucket(row['mean_luma'])
+        arm_dets = {}
+        for arm in ARMS:
+            win_w, win_h = WIN_WH[arm]
+            left, top = row['win_' + arm]
+            crop = png[top - row['slice_top']:top - row['slice_top'] + win_h]
+            started = time.perf_counter()
+            dets, _, _ = models[arm].detect(crop, gates)
+            timings[arm].append((time.perf_counter() - started) * 1000)
+            dets = shifted(dets, left, top)  # tile space, where the truth lives
+            arm_dets[arm] = dets
+            if dets:
+                detections[arm][row['sample']] = [[x.class_id, round(x.confidence, 3), x.x, x.y, x.w, x.h]
+                                                  for x in dets]
+            gated = [t for t in truth
+                     if centre_inside(t, left, top, win_w, win_h)
+                     and d.passes_size_gate(t.class_id, t.w, t.h, win_w, win_h, args.min_rel_h)]
+            pairs = match(gated, dets, args.iou)
+            matched_ref = {ri for ri, _, _ in pairs}
+            matched_cand = {ci for _, ci, _ in pairs}
+            for t in gated:
+                group = d.class_group(t.class_id)
+                for key in det_keys(row['camera'], t, light):
+                    tallies[arm][(key, group)].ref += 1
+            for det in dets:
+                group = d.class_group(det.class_id)
+                for key in det_keys(row['camera'], det, light):
+                    tallies[arm][(key, group)].cand += 1
+            for ri, ci, overlap in pairs:
+                group = d.class_group(gated[ri].class_id)
+                for key in det_keys(row['camera'], gated[ri], light):
+                    tally = tallies[arm][(key, group)]
+                    tally.matched += 1
+                    tally.conf_delta.append(dets[ci].confidence - gated[ri].confidence)
+                    tally.ious.append(overlap)
+            for ri, t in enumerate(gated):
+                if ri in matched_ref:
+                    continue
+                best = best_overlap_conf(t, dets, args.iou)
+                for key in det_keys(row['camera'], t, light):
+                    tallies[arm][(key, d.class_group(t.class_id))].miss_best_conf.append(best)
+
+        # window-geometry cost: ungated truth by centre, either window
+        for t in truth:
+            group = d.class_group(t.class_id)
+            if group not in GROUPS:
+                continue
+            in_today = centre_inside(t, *row['win_today'], *WIN_WH['today'])
+            in_cand = centre_inside(t, *row['win_cand'], *WIN_WH['cand'])
+            if in_today:
+                coverage[group]['today'] += 1
+            if in_cand:
+                coverage[group]['cand'] += 1
+            if in_today and not in_cand:
+                coverage[group]['lost_by_cand'] += 1
+
+        # paired persons: inside both windows and passing the stricter (640) gate
+        shared = [t for t in truth if t.class_id == d.CLASS_PERSON
+                  and centre_inside(t, *row['win_today'], *WIN_WH['today'])
+                  and centre_inside(t, *row['win_cand'], *WIN_WH['cand'])
+                  and d.passes_size_gate(t.class_id, t.w, t.h, *WIN_WH['today'], args.min_rel_h)]
+        if shared:
+            found_today = {ri for ri, _, _ in match(shared, arm_dets['today'], args.iou)}
+            found_cand = {ri for ri, _, _ in match(shared, arm_dets['cand'], args.iou)}
+            for ri in range(len(shared)):
+                if ri in found_today and ri in found_cand:
+                    paired['both'] += 1
+                elif ri in found_today:
+                    paired['today_only'] += 1
+                elif ri in found_cand:
+                    paired['cand_only'] += 1
+                else:
+                    paired['neither'] += 1
+
+    by_arm = {}
+    for arm in ARMS:
+        by_key = defaultdict(dict)
+        for (key, group), tally in sorted(tallies[arm].items()):
+            if group in GROUPS:
+                by_key[key][group] = tally.summary()
+        by_arm[arm] = by_key
+    report = {
+        'samples': len(rows), 'min_iou': args.iou,
+        'gates': {'conf': args.conf, 'min_rel_h': args.min_rel_h, 'classes': 'person,vehicle,bike'},
+        'models': {arm: {'path': m.path, 'input_wh': [m.input_w, m.input_h]} for arm, m in models.items()},
+        'coverage_ungated': {g: v for g, v in sorted(coverage.items())},
+        'paired_persons_both_windows': paired,
+        'mcnemar_p_persons': exact_mcnemar(paired['both'], paired['today_only'], paired['cand_only']),
+        'arms': by_arm,
+        'detections': detections,
+        'mac_latency': {arm: {'n': len(t), 'p50_ms': round(float(np.percentile(t, 50)), 2),
+                              'mean_ms': round(float(np.mean(t)), 2)} for arm, t in timings.items()},
+    }
+    print(f'{len(rows)} samples; gates conf {args.conf}, minRelH {args.min_rel_h}, IoU {args.iou}')
+    for arm in ARMS:
+        w, h = report['models'][arm]['input_wh']
+        print(f'\n== arm {arm} ({w}x{h} window) vs teacher inside its window')
+        print(f'{"slice":<24}{"group":<9}{"truth":>6}{"found":>6}{"miss":>6}{"extra":>6}{"recall%":>9}{"prec%":>8}')
+        for key, groups in by_arm[arm].items():
+            for group, s in groups.items():
+                print(f'{key:<24}{group:<9}{s["ref"]:>6}{s["matched"]:>6}{s["misses"]:>6}{s["extras"]:>6}'
+                      f'{str(s["recall_vs_ref_pct"]):>9}{str(s["precision_vs_ref_pct"]):>8}')
+    print('\nwindow geometry (ungated teacher objects, centre inside):')
+    for group, v in sorted(coverage.items()):
+        print(f'  {group}: inside 640x640 {v["today"]}, inside 640x480 {v["cand"]}, lost {v["lost_by_cand"]}')
+    print(f'\npaired persons inside both windows: {paired}  McNemar p = {report["mcnemar_p_persons"]}')
+    if args.out:
+        with open(args.out, 'w') as f:
+            json.dump(report, f, indent=1)
+        print(f'report -> {args.out}')
+
+
+if __name__ == '__main__':
+    main()
