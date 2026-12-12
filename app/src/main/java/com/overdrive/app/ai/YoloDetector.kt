@@ -459,7 +459,14 @@ class YoloDetector(private val context: Context) {
         synchronized(interpLock) {
             val interp = interpreter ?: return emptyList()
 
-            val geom = if (width != height) letterboxGeometry(width, height) else null
+            // Letterbox every size that is not already the model's native
+            // canvas — including square sources under a rectangular model
+            // (e.g. a 640x640 rollback asset fed to the 640x480 canvas, which
+            // must pad, not stretch). The old `width != height` routing
+            // predated rectangular models and silently stretched square
+            // sources here.
+            val geom = if (width != inputWidth || height != inputHeight)
+                letterboxGeometry(width, height) else null
             val modelInput = if (!inputIsQuantized && width == inputWidth && height == inputHeight
                     && processedData.size == inputWidth * inputHeight * 3) {
                 // An opaque RGB image already at model resolution needs no
