@@ -239,7 +239,7 @@ public final class ActorTracker {
      *
      * Rationale: {@code detections} arrive in the crop's NATIVE space (640×480
      * foveated window or 320×240 mosaic). The foveated window is a moving
-     * ~160×160 SUB-REGION of the quadrant, so even per-own-dims normalization
+     * ~160×120 SUB-REGION of the quadrant, so even per-own-dims normalization
      * (audit R3b Ext-8) leaves a ~3× normalized-area step across every
      * mosaic↔foveated flip: stableFrames reset on every flip, computeTrend could
      * manufacture APPROACHING, and Path-B IoU failed off-center. All
@@ -640,7 +640,7 @@ public final class ActorTracker {
             // foveated boxes into the constant 320×240 quadrant frame before
             // update(), so a mosaic↔foveated crop flip is a genuine no-op here.
             // (The R3b Ext-8 per-own-dims normalization was NOT flip-immune: the
-            // foveated window is a moving ~160×160 sub-region of the quadrant,
+            // foveated window is a moving ~160×120 sub-region of the quadrant,
             // so normalized area still stepped ~3× on every flip and reset
             // stableFrames on a genuinely still object.) The normalized-space
             // formulation is kept as the minimal diff — with constant 320×240
@@ -787,7 +787,7 @@ public final class ActorTracker {
             // constants' own doc ("foveated path is rescaled to quadrant
             // first"): the native-dims ratio was self-consistent within a
             // frame but MAGNIFICATION-biased — the foveated window covers a
-            // ~160×160 sub-region of the 320×240 quadrant, inflating the
+            // ~160×120 sub-region of the 320×240 quadrant, inflating the
             // person ratio 1.5× and the vehicle ratio 2×, crossing proximity
             // tiers (MID→CLOSE, CLOSE→VERY_CLOSE) and lifetime-latching
             // escalated severity via peakProximity. Mosaic frames are
@@ -798,6 +798,19 @@ public final class ActorTracker {
                 ratio = qQuadW > 0 ? (float) qw / qQuadW : 0f;
             } else {
                 ratio = qQuadH > 0 ? (float) qh / qQuadH : 0f;
+                // The foveated window is mapped into the 320x240 quadrant
+                // before this ratio is taken, so on 960-row tiles a full-
+                // window person tops out at 0.50 of the quadrant, under the
+                // 0.60 VERY_CLOSE height threshold (only the feet-low rule
+                // could reach it). Scale the measure back to the 640-row
+                // reference the thresholds were tuned on, so a person
+                // covering the same FRACTION of the window reaches the same
+                // tier. quadH is the native crop height (480 foveated, 240
+                // mosaic); a 640 rollback asset scales by 1.0 and keeps the
+                // old behaviour exactly. Mosaic frames are untouched.
+                if (quadH > 240) {
+                    ratio *= 640f / quadH;
+                }
             }
             Proximity prox = ratioToProximity(ratio);
             if (classGroup == ClassGroup.PERSON) {

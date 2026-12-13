@@ -115,7 +115,7 @@ public final class DistanceEstimator {
      *                       coordinate space was passed to YOLO — mosaic
      *                       quadrant 320×240 or foveated 640×480)
      * @param frameHeightPx  Height of the frame YOLO ran on (240 mosaic
-     *                       quadrant, 640 foveated)
+     *                       quadrant, 480 foveated)
      * @param verticalFovDeg Effective vertical FOV of THAT frame after
      *                       any dewarp / crop. For mosaic quadrants this
      *                       is roughly the camera's vertical FOV; for

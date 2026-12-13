@@ -325,10 +325,11 @@ class YoloDetector(private val context: Context) {
             // Ultralytics TFLite exports are NHWC [1, H, W, 3]. Square AND
             // rectangular exports are supported: every consumer below derives
             // its scale from (inputWidth, inputHeight), so a non-square
-            // export cannot silently skew coordinates. (Square-only was the
-            // pre-1b stance; the shipped asset is now 640×480.)
+            // export cannot silently skew coordinates. The trailing channel
+            // count must be 3: a channels-first export is refused here at
+            // load instead of producing garbage on every run.
             val inShape = inputTensor.shape()
-            if (inShape.size == 4 && inShape[1] > 0 && inShape[2] > 0) {
+            if (inShape.size == 4 && inShape[1] > 0 && inShape[2] > 0 && inShape[3] == 3) {
                 inputHeight = inShape[1]
                 inputWidth = inShape[2]
             } else {

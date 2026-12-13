@@ -582,7 +582,11 @@ public class FoveatedCropper {
         }
 
         float cropLeft = centerX - cropWidthNorm / 2.0f;
-        float cropTop = centerY - cropHeightNorm / 2.0f;
+        // Bias the window UP by a quarter of its height: the motion centroid
+        // usually sits at the hips/legs, so a centroid-centred 480-row window
+        // cuts off an upright person's head. Placing the centroid at 75 % of
+        // the window height keeps heads in frame. Still clamped to the tile.
+        float cropTop = centerY - cropHeightNorm * 0.75f;
 
         // Clamp the crop window to the role's quadrant bounds so we never
         // sample neighbouring cameras' pixels along the edges.

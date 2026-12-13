@@ -1650,10 +1650,10 @@ public class SurveillanceEngineGpu {
     // the AI thread between the reader's two reads could compose new
     // detections with the OLD height (or vice-versa). Re-audit caught a torn-
     // read window where mosaic detections (240-space) got read with a
-    // foveated frame-height (640) → reader assumed foveated FOV scaling →
-    // 3-5× distance overestimate intermittently. One atomic eliminates the
-    // window — the reader sees either the old YoloPublication or the new
-    // one, never a mix.
+    // foveated frame-height (then 640, now CROP_HEIGHT) → reader assumed
+    // foveated FOV scaling → 3-5× distance overestimate intermittently.
+    // One atomic eliminates the window — the reader sees either the old
+    // YoloPublication or the new one, never a mix.
     private final java.util.concurrent.atomic.AtomicReferenceArray<YoloPublication> lastYoloPublication =
             new java.util.concurrent.atomic.AtomicReferenceArray<>(MotionPipelineV2.NUM_QUADRANTS);
 
@@ -1667,7 +1667,7 @@ public class SurveillanceEngineGpu {
         // True when the SOURCE pixels were a foveated crop (audit R5 / R4
         // coords #1): the M2 fix publishes affine-mapped quadrant-space
         // boxes (frameHeightPx=240) for foveated runs, which made the
-        // frameH>=640 isFoveated inference false and silently disabled the
+        // frameH>=CROP_HEIGHT isFoveated inference false and silently disabled the
         // tile-edge distance guard for exactly the detections it was added
         // for. Consumers needing "were these pixels foveated" read this
         // bit; consumers needing the coordinate SPACE keep frameHeightPx.
@@ -5756,9 +5756,18 @@ public class SurveillanceEngineGpu {
                         : FisheyeDewarp.dewarpForDetector(cropData, qW, qH, qIdx);
                 final boolean dewarpApplied = (dewarpedInput != null);
 
+                // Keep minObjectSize in the SAME absolute units as the
+                // 640-row foveated crop: on the 480-row crop the raw ratio
+                // would admit persons/bikes at 3/4 of the old pixel height,
+                // so scale the threshold by 640/qH. (A 640 rollback asset
+                // scales by 1.0.) Mosaic qH=240 is untouched.
+                float minRelH = minObjectSizeFor(qIdx);
+                if (usedFoveated) {
+                    minRelH *= 640f / qH;
+                }
                 java.util.List<com.overdrive.app.ai.Detection> detections = detectorSnap.detect(
                         dewarpApplied ? dewarpedInput : cropData,
-                        qW, qH, aiConfidence, detectPerson, detectCar, detectAnimal, detectBike, minObjectSizeFor(qIdx));
+                        qW, qH, aiConfidence, detectPerson, detectCar, detectAnimal, detectBike, minRelH);
                 // Inference actually ran (an empty result still counts — it proves
                 // the lane is alive, which is exactly what the field log could not
                 // distinguish from "never dispatched").
@@ -7804,7 +7813,7 @@ public class SurveillanceEngineGpu {
      *   1. <b>Technique A</b> (preferred) — class-conditional bbox-height
      *      inference from the latest YOLO detections in this quadrant.
      *      Uses the coord-space frame height the AI ran against
-     *      (mosaic 240 vs foveated 640) so the focal/bbox ratio is
+     *      (mosaic 240 vs foveated 480) so the focal/bbox ratio is
      *      coherent. Picks the closest predicted detection (audit M2).
      *   2. <b>Technique B</b> (fallback) — discrete tier from motion-block
      *      density + lowest-active-row, plus trend from the per-tick
@@ -11697,7 +11706,7 @@ public class SurveillanceEngineGpu {
                 // produced these detections — pull from the publication.
                 // Since the M2 fix, mappable foveated runs publish QUADRANT
                 // space (qH=240); only the foveated-without-affine fallback
-                // still publishes 640-window space.
+                // still publishes foveated-window space (height >= CROP_HEIGHT).
                 int qH = pub.frameHeightPx > 0 ? pub.frameHeightPx : (THUMBNAIL_HEIGHT / 2);
                 int qW = qH >= FoveatedCropper.CROP_HEIGHT
                         ? FoveatedCropper.CROP_WIDTH : (THUMBNAIL_WIDTH / 2);
