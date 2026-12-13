@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import compare as c  # noqa: E402
 import detector as d  # noqa: E402
+import foveated_eval as fe  # noqa: E402
 
 
 def det(cls, conf, x, y, w, h):
@@ -116,7 +117,45 @@ def test_tally_equal_bucket_pair_keeps_legacy_matched():
     # Same-bucket pair: matched_ref == matched_cand, matched (the legacy key)
     # and the agreement math read exactly like the pre-fix counter.
     t = c.Tally()
-    t.ref = t.cand = t.matched_ref = t.matched_cand = 1
+    t.ref = t.cand = t.matched_ref = t.matched_cand = t.matched_both = 1
     s = t.summary()
     assert (s['matched'], s['misses'], s['extras']) == (1, 0, 0)
     assert s['agreement_pct'] == 100.0
+
+
+def test_cross_bucket_agreement_counts_only_wholly_in_bucket_pairs():
+    # Round-3 finding: two people swapping height buckets (ref 35/36, cand
+    # 36/35) both match, but NO pair lives wholly in one bucket, so far/mid
+    # must show matched=0 and agreement 0 -- min(matched_ref, matched_cand)
+    # used to credit one DIFFERENT pair per bucket as a match.
+    rows = [{'crop': 'e1/0_front.png', 'event': 'e1', 'camera': 'front', 'mean_luma': 120}]
+    ref = [([det(0, 0.9, 0, 0, 20, 35), det(0, 0.8, 100, 0, 20, 36)], [])]
+    cand = [([det(0, 0.85, 0, 0, 20, 36), det(0, 0.75, 100, 0, 20, 35)], [])]
+    by_key = c.compare(rows, ref, cand, 0.5)['by_key']
+    far = by_key['height:far']['person']
+    mid = by_key['height:mid']['person']
+    alls = by_key['all']['person']
+    assert (far['matched_ref'], far['matched_cand'], far['matched']) == (1, 1, 0)
+    assert far['agreement_pct'] == 0.0
+    assert (mid['matched_ref'], mid['matched_cand'], mid['matched']) == (1, 1, 0)
+    assert mid['agreement_pct'] == 0.0
+    assert alls['matched'] == 2 and alls['agreement_pct'] == 100.0
+    # misses/extras stay per-side coherent
+    assert (far['misses'], far['extras'], mid['misses'], mid['extras']) == (0, 0, 0, 0)
+
+
+def test_paired_gate_applies_to_both_arms():
+    # Round-3 finding on foveated_eval: the McNemar shared set gated only on
+    # the today-visible clip; an object whose candidate-visible part fails
+    # the candidate gate got counted and could show as today_only although
+    # the candidate cannot possibly detect it.
+    t = d.Detection(0, 0.9, 320, 688, 40, 60)  # centre 718: inside [160,800) and [240,720)
+    vis_today = fe.clip_to_window(t, 0, 160, 640, 640)
+    vis_cand = fe.clip_to_window(t, 0, 240, 640, 480)
+    assert vis_today is not None and vis_cand is not None
+    assert d.passes_size_gate(0, vis_today.w, vis_today.h, 640, 640, 0.08)
+    assert not d.passes_size_gate(0, vis_cand.w, vis_cand.h, 640, 480, 0.08)  # 32/480 = 6.67% < 8%
+    # the shared-set construction in foveated_eval.main rejects it:
+    shared_kept = vis_cand is not None and d.passes_size_gate(
+        t.class_id, vis_cand.w, vis_cand.h, 640, 480, 0.08)
+    assert not shared_kept

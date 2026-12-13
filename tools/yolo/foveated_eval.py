@@ -192,6 +192,8 @@ def main():
                     tallies[arm][(key, group)].matched_ref += 1
                 for key in cand_keys:
                     tallies[arm][(key, group)].matched_cand += 1
+                for key in set(ref_keys) & set(cand_keys):
+                    tallies[arm][(key, group)].matched_both += 1
                 # Pair-level stats are recorded once, on the reference box's keys.
                 for key in ref_keys:
                     tally = tallies[arm][(key, group)]
@@ -235,6 +237,13 @@ def main():
                 continue
             vis_cand = clip_to_window(t, *row['win_cand'], *WIN_WH['cand'])
             if vis_cand is None:
+                continue
+            # The paired test compares MODEL quality, not crop geometry: an
+            # object whose candidate-window-visible part cannot pass the
+            # candidate gate is un-detectable by construction, so counting it
+            # would attribute a crop loss to the model (adversarial round 3).
+            if not d.passes_size_gate(t.class_id, vis_cand.w, vis_cand.h,
+                                      *WIN_WH['cand'], args.min_rel_h):
                 continue
             shared.append((vis_today, vis_cand))
         if shared:

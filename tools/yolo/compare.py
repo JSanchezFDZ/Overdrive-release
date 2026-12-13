@@ -93,22 +93,25 @@ class Tally:
         # boxes land in different height buckets contributes matched_ref to
         # the reference bucket and matched_cand to the candidate bucket, so
         # misses = ref - matched_ref >= 0 and extras = cand - matched_cand
-        # in every bucket (adversarial-review finding #4).
-        self.matched_ref = self.matched_cand = 0
+        # in every bucket (adversarial-review finding #4). matched_both
+        # counts only pairs whose BOTH boxes live in this bucket; it is the
+        # honest intersection for agreement/union -- min(matched_ref,
+        # matched_cand) would credit DIFFERENT pairs as one match
+        # (adversarial-review round 3).
+        self.matched_ref = self.matched_cand = self.matched_both = 0
         self.conf_delta, self.ious, self.miss_best_conf = [], [], []
 
     def summary(self):
         def pct(num, den):
             return None if den == 0 else round(100.0 * num / den, 2)
-        matched = min(self.matched_ref, self.matched_cand)  # pairs counted here
-        union = self.ref + self.cand - matched
+        union = self.ref + self.cand - self.matched_both
         return {
-            'ref': self.ref, 'cand': self.cand, 'matched': matched,
+            'ref': self.ref, 'cand': self.cand, 'matched': self.matched_both,
             'matched_ref': self.matched_ref, 'matched_cand': self.matched_cand,
             'misses': self.ref - self.matched_ref, 'extras': self.cand - self.matched_cand,
             'recall_vs_ref_pct': pct(self.matched_ref, self.ref),
             'precision_vs_ref_pct': pct(self.matched_cand, self.cand),
-            'agreement_pct': pct(matched, union),
+            'agreement_pct': pct(self.matched_both, union),
             'conf_delta_median': round(float(np.median(self.conf_delta)), 4) if self.conf_delta else None,
             'conf_delta_mean': round(float(np.mean(self.conf_delta)), 4) if self.conf_delta else None,
             'iou_median': round(float(np.median(self.ious)), 3) if self.ious else None,
@@ -171,6 +174,8 @@ def compare(rows, ref_results, cand_results, min_iou):
                 tallies[(key, group)].matched_ref += 1
             for key in cand_keys:
                 tallies[(key, group)].matched_cand += 1
+            for key in set(ref_keys) & set(cand_keys):
+                tallies[(key, group)].matched_both += 1
             # Pair-level stats are recorded once, on the reference box's buckets.
             for key in ref_keys:
                 tally = tallies[(key, group)]
