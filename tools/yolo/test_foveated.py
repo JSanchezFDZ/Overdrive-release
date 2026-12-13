@@ -121,7 +121,8 @@ def production_window(centroid_x, centroid_y, win_w, win_h):
     center_x = strip_offset_x + cam_norm_x * 0.25
     center_y = cam_norm_y
     crop_left = max(quad_left, min(center_x - crop_width_norm / 2, quad_right - crop_width_norm))
-    crop_top = max(quad_top, min(center_y - crop_height_norm / 2, quad_bottom - crop_height_norm))
+    # Production biases the window UP by 1/4 of its height (centroid at 75 %).
+    crop_top = max(quad_top, min(center_y - crop_height_norm * 0.75, quad_bottom - crop_height_norm))
     return (crop_left - strip_offset_x) * strip_w, crop_top * strip_h
 
 

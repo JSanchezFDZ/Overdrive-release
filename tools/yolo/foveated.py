@@ -149,7 +149,10 @@ def foveated_window(centroid_x, centroid_y, win_w, win_h, tile_w=TILE_W, tile_h=
     cx = (centroid_x + 0.5) * BLOCK_SIZE * (tile_w / QUAD_W)
     cy = (centroid_y + 0.5) * BLOCK_SIZE * (tile_h / QUAD_H)
     left = int(round(cx - win_w / 2.0))
-    top = int(round(cy - win_h / 2.0))
+    # Production biases the window UP by a quarter of its height: the motion
+    # centroid usually sits at the hips/legs, so the centroid sits at 75 % of
+    # the window height to keep an upright person's head in frame.
+    top = int(round(cy - win_h * 0.75))
     left = max(0, min(left, tile_w - win_w))
     top = max(0, min(top, tile_h - win_h))
     return left, top

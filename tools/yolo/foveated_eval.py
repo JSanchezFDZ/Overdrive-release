@@ -157,7 +157,13 @@ def main():
             left, top = row['win_' + arm]
             crop = png[top - row['slice_top']:top - row['slice_top'] + win_h]
             started = time.perf_counter()
-            dets, _, _ = models[arm].detect(crop, gates)
+            # Match production's foveated gate: minRelH scaled by 640/qH so the
+            # absolute pixel threshold is the same on the 640 and 480 windows.
+            arm_gates = d.GateConfig(conf_threshold=gates.conf_threshold,
+                                     min_relative_height=args.min_rel_h * (640.0 / win_h),
+                                     detect_person=True, detect_car=True,
+                                     detect_bike=True, detect_animal=False)
+            dets, _, _ = models[arm].detect(crop, arm_gates)
             timings[arm].append((time.perf_counter() - started) * 1000)
             dets = shifted(dets, left, top)  # tile space, where the truth lives
             arm_dets[arm] = dets
@@ -171,7 +177,12 @@ def main():
                 vis = clip_to_window(t, left, top, win_w, win_h)
                 if vis is None:
                     continue
-                if d.passes_size_gate(t.class_id, vis.w, vis.h, win_w, win_h, args.min_rel_h):
+                # Production keeps minObjectSize in the same absolute units
+                # as the old 640-row foveated crop, so on the 480-row window
+                # the threshold is scaled by 640/win_h (SurveillanceEngineGpu
+                # minRelH *= 640f/qH on the foveated path).
+                effective_min_rel_h = args.min_rel_h * (640.0 / win_h)
+                if d.passes_size_gate(t.class_id, vis.w, vis.h, win_w, win_h, effective_min_rel_h):
                     gated.append(vis)
             pairs = match(gated, dets, args.iou)
             matched_ref = {ri for ri, _, _ in pairs}
@@ -243,7 +254,7 @@ def main():
             # candidate gate is un-detectable by construction, so counting it
             # would attribute a crop loss to the model (adversarial round 3).
             if not d.passes_size_gate(t.class_id, vis_cand.w, vis_cand.h,
-                                      *WIN_WH['cand'], args.min_rel_h):
+                                      *WIN_WH['cand'], args.min_rel_h * (640.0 / WIN_WH['cand'][1])):
                 continue
             shared.append((vis_today, vis_cand))
         if shared:
