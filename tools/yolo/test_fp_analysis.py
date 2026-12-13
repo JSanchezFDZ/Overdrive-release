@@ -3,7 +3,11 @@
 python3 -I -m pytest tools/yolo/test_fp_analysis.py
 """
 import os
+import pytest
+import shutil
+import subprocess
 import sys
+import tempfile
 
 import numpy as np
 
@@ -11,6 +15,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import detector as d  # noqa: E402
 import fp_analysis as fp  # noqa: E402
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
 
 def det(x=100, y=80, w=40, h=60, conf=0.5, cls=2):
@@ -102,3 +108,77 @@ def test_det_to_raw_front_camera_is_identity():
     det = d.Detection(2, 0.9, 10, 20, 30, 40)
     assert fp.det_to_raw(det, 0) == det
     assert fp.det_to_raw(det, 2) == det
+
+
+TRACK_DRIVER = r'''
+package com.overdrive.app.surveillance;
+public final class TrackParityDriver {
+    public static void main(String[] args) throws Exception {
+        java.util.List<String> lines = java.nio.file.Files.readAllLines(java.nio.file.Paths.get(args[0]));
+        ActorTracker t = new ActorTracker();
+        int frame = 0;
+        for (String line : lines) {
+            if (line.equals("NEW")) { t = new ActorTracker(); frame = 0; continue; }
+            String[] p = line.trim().split("\\s+");
+            java.util.List<com.overdrive.app.ai.Detection> dets = java.util.List.of(
+                new com.overdrive.app.ai.Detection(2, .8f, Integer.parseInt(p[0]),
+                    Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3])));
+            for (Actor a : t.update(dets, 0, 320, 240, 1000L, 1000L + (frame + 1) * 500L)) {
+                System.out.println("frame " + frame + " " + a.peakSeverity);
+            }
+            frame++;
+        }
+    }
+}
+'''
+
+# Sequences pinned from the adversarial review: codex_example ALERTs in the
+# real Java only when the centroid uses INTEGER division (ActorTracker
+# qcy = qy + qh / 2); approaching_close alerts either way; static and single
+# and receding tracks stay NOTICE.
+PARITY_SEQUENCES = [
+    [(100, 50, 120, 41), (100, 51, 130, 44), (100, 51, 140, 48)],
+    [(100, 50, 100, 50), (100, 56, 116, 58), (100, 63, 136, 68)],
+    [(50, 50, 200, 100)] * 4,
+    [(100, 50, 121, 43), (100, 51, 131, 45), (100, 51, 141, 49)],
+    [(100, 50, 120, 41)],
+    [(100, 100, 200, 100), (100, 60, 180, 90), (100, 30, 160, 80)],
+]
+
+
+@pytest.mark.skipif(shutil.which('javac') is None, reason='needs a JDK')
+def test_track_verdict_peak_severity_matches_production_java():
+    import test_detector
+    source_dir = os.path.join(REPO, 'app/src/main/java/com/overdrive/app/surveillance')
+    with tempfile.TemporaryDirectory() as tmp:
+        for rel, text in (('com/overdrive/app/surveillance/TrackParityDriver.java', TRACK_DRIVER),
+                          ('com/overdrive/app/ai/Detection.java', test_detector.DETECTION_SHIM)):
+            path = os.path.join(tmp, 'src', rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as fh:
+                fh.write(text)
+        classes = os.path.join(tmp, 'classes')
+        subprocess.run(['javac', '-d', classes,
+                        os.path.join(source_dir, 'ActorTracker.java'),
+                        os.path.join(source_dir, 'Actor.java'),
+                        os.path.join(source_dir, 'SeverityClassifier.java'),
+                        os.path.join(tmp, 'src/com/overdrive/app/surveillance/TrackParityDriver.java'),
+                        os.path.join(tmp, 'src/com/overdrive/app/ai/Detection.java')], check=True)
+        seq_file = os.path.join(tmp, 'seq.txt')
+        with open(seq_file, 'w') as fh:
+            for boxes in PARITY_SEQUENCES:
+                fh.write('NEW\n')
+                for x, y, w, h in boxes:
+                    fh.write(f'{x} {y} {w} {h}\n')
+        out = os.path.join(tmp, 'out.txt')
+        subprocess.run(['java', '-cp', classes, 'com.overdrive.app.surveillance.TrackParityDriver',
+                        seq_file], check=True, stdout=open(out, 'w'))
+        java_frames = [line.split()[-1] for line in open(out) if line.startswith('frame ')]
+    assert len(java_frames) == sum(len(s) for s in PARITY_SEQUENCES)
+    index = 0
+    for boxes in PARITY_SEQUENCES:
+        for i in range(len(boxes)):
+            verdict = fp.track_verdict([d.Detection(2, 0.8, x, y, w, h) for x, y, w, h in boxes[:i + 1]])
+            assert verdict['peak_severity'].upper() == java_frames[index], \
+                (index, verdict['peak_severity'], java_frames[index])
+            index += 1

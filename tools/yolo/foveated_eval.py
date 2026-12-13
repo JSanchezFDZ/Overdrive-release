@@ -83,6 +83,23 @@ def centre_inside(det, left, top, win_w, win_h):
     return left <= det.x + det.w / 2 < left + win_w and top <= det.y + det.h / 2 < top + win_h
 
 
+def clip_to_window(det, left, top, win_w, win_h):
+    """The part of a tile-space truth box the window can actually see (tile coords).
+
+    Membership stays centre-based (the teacher's co-visibility convention),
+    but the size gate and the IoU match must judge the VISIBLE box: a teacher
+    box extending past the window edge is detected only partially by
+    production, and matching the full box against the visible part caps IoU
+    below the threshold even for a perfect detection (adversarial-review
+    round 2). Returns None when the intersection is empty.
+    """
+    x1, y1 = max(det.x, left), max(det.y, top)
+    x2, y2 = min(det.x + det.w, left + win_w), min(det.y + det.h, top + win_h)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return d.Detection(det.class_id, det.confidence, x1, y1, x2 - x1, y2 - y1)
+
+
 def shifted(dets, dx, dy):
     return [d.Detection(x.class_id, x.confidence, x.x + dx, x.y + dy, x.w, x.h) for x in dets]
 
@@ -147,9 +164,15 @@ def main():
             if dets:
                 detections[arm][row['sample']] = [[x.class_id, round(x.confidence, 3), x.x, x.y, x.w, x.h]
                                                   for x in dets]
-            gated = [t for t in truth
-                     if centre_inside(t, left, top, win_w, win_h)
-                     and d.passes_size_gate(t.class_id, t.w, t.h, win_w, win_h, args.min_rel_h)]
+            gated = []
+            for t in truth:
+                if not centre_inside(t, left, top, win_w, win_h):
+                    continue
+                vis = clip_to_window(t, left, top, win_w, win_h)
+                if vis is None:
+                    continue
+                if d.passes_size_gate(t.class_id, vis.w, vis.h, win_w, win_h, args.min_rel_h):
+                    gated.append(vis)
             pairs = match(gated, dets, args.iou)
             matched_ref = {ri for ri, _, _ in pairs}
             matched_cand = {ci for _, ci, _ in pairs}
@@ -195,14 +218,30 @@ def main():
             if in_today and not in_cand:
                 coverage[group]['lost_by_cand'] += 1
 
-        # paired persons: inside both windows and passing the stricter (640) gate
-        shared = [t for t in truth if t.class_id == d.CLASS_PERSON
-                  and centre_inside(t, *row['win_today'], *WIN_WH['today'])
-                  and centre_inside(t, *row['win_cand'], *WIN_WH['cand'])
-                  and d.passes_size_gate(t.class_id, t.w, t.h, *WIN_WH['today'], args.min_rel_h)]
+        # paired persons: centre inside both windows, visible part passing the
+        # stricter (640) gate; each arm is matched against its own visible clip
+        shared = []
+        for t in truth:
+            if t.class_id != d.CLASS_PERSON:
+                continue
+            if not (centre_inside(t, *row['win_today'], *WIN_WH['today'])
+                    and centre_inside(t, *row['win_cand'], *WIN_WH['cand'])):
+                continue
+            vis_today = clip_to_window(t, *row['win_today'], *WIN_WH['today'])
+            if vis_today is None:
+                continue
+            if not d.passes_size_gate(t.class_id, vis_today.w, vis_today.h,
+                                      *WIN_WH['today'], args.min_rel_h):
+                continue
+            vis_cand = clip_to_window(t, *row['win_cand'], *WIN_WH['cand'])
+            if vis_cand is None:
+                continue
+            shared.append((vis_today, vis_cand))
         if shared:
-            found_today = {ri for ri, _, _ in match(shared, arm_dets['today'], args.iou)}
-            found_cand = {ri for ri, _, _ in match(shared, arm_dets['cand'], args.iou)}
+            found_today = {ri for ri, _, _ in
+                           match([v for v, _ in shared], arm_dets['today'], args.iou)}
+            found_cand = {ri for ri, _, _ in
+                          match([v for _, v in shared], arm_dets['cand'], args.iou)}
             for ri in range(len(shared)):
                 if ri in found_today and ri in found_cand:
                     paired['both'] += 1

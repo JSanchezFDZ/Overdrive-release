@@ -159,14 +159,16 @@ def tile_size_from_frame(frame_rgb):
     """Native tile (w, h) of one recorded 2x2 grid frame; validates the window fits.
 
     The recorder writes the full mosaic, so the tile is half the frame on each
-    axis. A strip whose tile cannot hold the foveated window cannot be cut
-    offline (production clamps the same window onto its own strip), so raise
-    instead of silently truncating.
+    axis. BOTH foveated windows are cut from the tile, so the tile must hold
+    the taller one (640x640), not just the candidate (adversarial-review
+    round 2: a tile passing only the 480 check silently truncated the 640
+    cut). Raise instead of silently truncating.
     """
     th, tw = frame_rgb.shape[0] // 2, frame_rgb.shape[1] // 2
-    if tw < WIN_W or th < WIN_H_CAND:
+    if tw < WIN_W or th < max(WIN_H_TODAY, WIN_H_CAND):
         raise ValueError(
-            f'tile {tw}x{th} cannot hold the foveated window {WIN_W}x{WIN_H_CAND}')
+            f'tile {tw}x{th} cannot hold the foveated windows '
+            f'{WIN_W}x{WIN_H_TODAY}/{WIN_W}x{WIN_H_CAND}')
     return tw, th
 
 

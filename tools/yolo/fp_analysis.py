@@ -109,7 +109,12 @@ def proximity(det):
 
 
 def trend(observations):
-    """ActorTracker.computeTrend over at most the latest six observations."""
+    """ActorTracker.computeTrend over at most the latest six observations.
+
+    Centroids use Java's INTEGER division (ActorTracker: qcy = qy + qh / 2 with
+    int operands) -- a half-pixel difference on odd-height boxes is exactly the
+    5/240 dCy threshold, verified against the real Java by the parity test.
+    """
     if len(observations) < 2:
         return 'unknown'
     history = observations[-6:]
@@ -118,7 +123,7 @@ def trend(observations):
     if area0 <= 0:
         return 'unknown'
     change = (last.w * last.h - area0) / area0
-    dcy = ((last.y + last.h / 2) - (first.y + first.h / 2)) / 240
+    dcy = ((last.y + last.h // 2) - (first.y + first.h // 2)) / 240
     if change > 0.10 and dcy >= 5 / 240:
         return 'approaching'
     if change < -0.10 and dcy <= -5 / 240:
@@ -134,8 +139,8 @@ def track_verdict(observations):
         if index:
             prev = observations[index - 1]
             area_drift = abs(det.w * det.h - prev.w * prev.h) / max(1, prev.w * prev.h)
-            dx = abs((det.x + det.w / 2 - prev.x - prev.w / 2) / 320)
-            dy = abs((det.y + det.h / 2 - prev.y - prev.h / 2) / 240)
+            dx = abs((det.x + det.w // 2 - prev.x - prev.w // 2) / 320)
+            dy = abs((det.y + det.h // 2 - prev.y - prev.h // 2) / 240)
             stable_frames = stable_frames + 1 if (
                 area_drift < STATIC_AREA_DRIFT and dx < STATIC_CENTROID_DRIFT_X
                 and dy < STATIC_CENTROID_DRIFT_Y) else 0

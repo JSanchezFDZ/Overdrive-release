@@ -214,7 +214,10 @@ def test_tile_size_derived_from_recorded_frame():
     assert f.tile_size_from_frame(frame) == (1280, 720)
 
 
-def test_tile_size_rejects_a_tile_that_cannot_hold_the_window():
+def test_tile_size_rejects_a_tile_that_cannot_hold_the_windows():
+    # must hold the TALLER window (640x640), not just the candidate
+    with pytest.raises(ValueError):
+        f.tile_size_from_frame(np.zeros((1280, 1200, 3), dtype=np.uint8))  # tile 600x640: no 640 rows
     with pytest.raises(ValueError):
         f.tile_size_from_frame(np.zeros((800, 1200, 3), dtype=np.uint8))  # tile 600x400
 
