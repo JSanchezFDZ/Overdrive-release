@@ -44,6 +44,9 @@ import detector as d  # noqa: E402
 BLOCK_SIZE = 32
 GRID_COLS, GRID_ROWS = 10, 8
 QUAD_W, QUAD_H = 320, 240
+# Default native tile (this car's 1280x960 strip). Deriving per event from the
+# recorded frame is the source of truth; these constants only back the module
+# API for callers that have no video in hand.
 TILE_W, TILE_H = 1280, 960
 WIN_W, WIN_H_TODAY, WIN_H_CAND = 640, 640, 480
 
@@ -133,22 +136,38 @@ def motion_centroid(prev, cur):
     return size, cx, cy
 
 
-def foveated_window(centroid_x, centroid_y, win_w, win_h):
+def foveated_window(centroid_x, centroid_y, win_w, win_h, tile_w=TILE_W, tile_h=TILE_H):
     """FoveatedCropper.crop legacy 4-strip window, in RAW tile pixels.
 
     Production maps the block centroid with (c + 0.5) * 32 on the 320x240
-    quadrant, normalizes by 320/240, scales to the tile, centres the window
+    quadrant, normalizes by 320/240, scales to the tile (its own strip size:
+    1280x960 on this car, 1280x720 on other profiles), centres the window
     there and clamps it to the role bounds (the tile). The shader samples
     the window 1:1, so the offline cut is the same pixels; the centre rounds
     to the nearest texel (< 1 px shift, identical for both arms).
     """
-    cx = (centroid_x + 0.5) * BLOCK_SIZE * (TILE_W / QUAD_W)
-    cy = (centroid_y + 0.5) * BLOCK_SIZE * (TILE_H / QUAD_H)
+    cx = (centroid_x + 0.5) * BLOCK_SIZE * (tile_w / QUAD_W)
+    cy = (centroid_y + 0.5) * BLOCK_SIZE * (tile_h / QUAD_H)
     left = int(round(cx - win_w / 2.0))
     top = int(round(cy - win_h / 2.0))
-    left = max(0, min(left, TILE_W - win_w))
-    top = max(0, min(top, TILE_H - win_h))
+    left = max(0, min(left, tile_w - win_w))
+    top = max(0, min(top, tile_h - win_h))
     return left, top
+
+
+def tile_size_from_frame(frame_rgb):
+    """Native tile (w, h) of one recorded 2x2 grid frame; validates the window fits.
+
+    The recorder writes the full mosaic, so the tile is half the frame on each
+    axis. A strip whose tile cannot hold the foveated window cannot be cut
+    offline (production clamps the same window onto its own strip), so raise
+    instead of silently truncating.
+    """
+    th, tw = frame_rgb.shape[0] // 2, frame_rgb.shape[1] // 2
+    if tw < WIN_W or th < WIN_H_CAND:
+        raise ValueError(
+            f'tile {tw}x{th} cannot hold the foveated window {WIN_W}x{WIN_H_CAND}')
+    return tw, th
 
 
 def union_slice(tile, top_today, top_cand, left):
@@ -164,6 +183,7 @@ def extract_event(mp4, out_dir, wanted_frames, fps):
     if not capture.isOpened():
         raise RuntimeError(f'cannot open {mp4}')
     os.makedirs(os.path.join(out_dir, event), exist_ok=True)
+    tile_w = tile_h = None
     wanted = set(wanted_frames)
     rows, index, prev = [], 0, None
     while wanted:
@@ -173,6 +193,8 @@ def extract_event(mp4, out_dir, wanted_frames, fps):
         if index in wanted:
             wanted.discard(index)
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            if tile_w is None:
+                tile_w, tile_h = tile_size_from_frame(rgb)
             tiles = d.split_recorded_grid(rgb)
             mosaics = [d.gpu_downscale_tile(t) for t in tiles]
             sampled = [sampled_luma(m) for m in mosaics]
@@ -182,8 +204,8 @@ def extract_event(mp4, out_dir, wanted_frames, fps):
                     if found is None:
                         continue
                     size, cx, cy = found
-                    left, top_today = foveated_window(cx, cy, WIN_W, WIN_H_TODAY)
-                    _, top_cand = foveated_window(cx, cy, WIN_W, WIN_H_CAND)
+                    left, top_today = foveated_window(cx, cy, WIN_W, WIN_H_TODAY, tile_w, tile_h)
+                    _, top_cand = foveated_window(cx, cy, WIN_W, WIN_H_CAND, tile_w, tile_h)
                     png, slice_top = union_slice(tile, top_today, top_cand, left)
                     name = f'{event}/{index:05d}_{d.QUADRANT_NAMES[q]}.png'
                     cv2.imwrite(os.path.join(out_dir, name), cv2.cvtColor(png, cv2.COLOR_RGB2BGR))
@@ -193,13 +215,13 @@ def extract_event(mp4, out_dir, wanted_frames, fps):
                         'camera': d.QUADRANT_NAMES[q], 'component_size': size,
                         'centroid': [round(cx, 4), round(cy, 4)],
                         'win_today': [left, top_today], 'win_cand': [left, top_cand],
-                        'slice_top': slice_top,
+                        'slice_top': slice_top, 'tile': [tile_w, tile_h],
                         'mean_luma': round(float(luma_plane(mosaics[q]).mean()), 2),
                     })
             prev = sampled
         index += 1
     capture.release()
-    return rows
+    return rows, (tile_w, tile_h)
 
 
 def main():
@@ -218,9 +240,9 @@ def main():
     samples, events = [], {}
     for mp4 in sorted(glob.glob(os.path.join(args.events, 'event_*.mp4'))):
         event = os.path.splitext(os.path.basename(mp4))[0]
-        rows = extract_event(mp4, args.out, wanted.get(event, ()), index['events'][event]['video_fps'])
+        rows, tile = extract_event(mp4, args.out, wanted.get(event, ()), index['events'][event]['video_fps'])
         samples.extend(rows)
-        events[event] = {'samples': len(rows)}
+        events[event] = {'samples': len(rows), 'tile': list(tile) if tile[0] else None}
         print(f'{event}: {len(rows)} foveated samples', flush=True)
     with open(os.path.join(args.out, 'index.json'), 'w') as f:
         json.dump({'windows': {'today': [WIN_W, WIN_H_TODAY], 'cand': [WIN_W, WIN_H_CAND]},

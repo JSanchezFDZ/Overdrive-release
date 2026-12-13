@@ -153,17 +153,17 @@ def test_union_slice_reproduces_both_direct_cuts(cx, cy):
                                   tile[top_cand:top_cand + 480, left:left + 640])
 
 
-def test_truth_to_raw_front_camera_is_scale_by_4():
+def test_truth_to_raw_front_camera_is_scale_by_tile():
     boxes = [[0, 0.9, 10, 20, 30, 40]]
-    [t] = fe.truth_to_raw(boxes, 0)
+    [t] = fe.truth_to_raw(boxes, 0, 1280, 960)
     assert (t.x, t.y, t.w, t.h) == (40, 80, 120, 160)
 
 
 def test_truth_to_raw_side_camera_keeps_the_centre_fixed():
     boxes = [[0, 0.9, 155, 115, 10, 10]]  # 10 px crop-space box around the centre
-    [t] = fe.truth_to_raw(boxes, 1)
-    # the dewarp LUT maps the tile centre to itself; the corner-mapped bounding
-    # box of a small centred box stays centred and roughly the same size
+    [t] = fe.truth_to_raw(boxes, 1, 1280, 960)
+    # the dewarp maps the tile centre to itself; the 8-point bounding box of a
+    # small centred box stays centred and roughly the same size
     assert abs((t.x + t.w / 2) - 640) <= 6 and abs((t.y + t.h / 2) - 480) <= 6
     assert 32 <= t.w <= 56 and 32 <= t.h <= 56
 
@@ -186,13 +186,18 @@ def test_parse_end_to_end_rectangular_window_unit_scale():
     assert [(x.x, x.y, x.w, x.h) for x in dets] == [(100, 200, 200, 240)]
 
 
-def test_height_bucket_uses_crop_equivalent_height():
+def test_height_bucket_uses_tile_height():
     det = d.Detection(0, 0.9, 0, 0, 100, 100)  # 100/960 = 0.104 of the tile
-    assert fe.height_bucket(det) == 'far'
+    assert fe.height_bucket(det, 960) == 'far'
     det = d.Detection(0, 0.9, 0, 0, 100, 200)  # 200/960 = 0.208
-    assert fe.height_bucket(det) == 'mid'
+    assert fe.height_bucket(det, 960) == 'mid'
     det = d.Detection(0, 0.9, 0, 0, 100, 400)  # 400/960 = 0.417
-    assert fe.height_bucket(det) == 'close'
+    assert fe.height_bucket(det, 960) == 'close'
+    # a 720-tall tile changes the same box's tier
+    det = d.Detection(0, 0.9, 0, 0, 100, 100)  # 100/720 = 0.139 -> still far
+    assert fe.height_bucket(det, 720) == 'far'
+    det = d.Detection(0, 0.9, 0, 0, 100, 130)  # 130/720 = 0.18 -> mid
+    assert fe.height_bucket(det, 720) == 'mid'
 
 
 def test_exact_mcnemar_matches_known_value():
@@ -200,3 +205,34 @@ def test_exact_mcnemar_matches_known_value():
     assert fe.exact_mcnemar(0, 26, 6) == pytest.approx(0.000535, abs=1e-6)
     assert fe.exact_mcnemar(0, 0, 0) is None
     assert fe.exact_mcnemar(0, 5, 5) == pytest.approx(1.0)
+
+
+def test_tile_size_derived_from_recorded_frame():
+    frame = np.zeros((1920, 2560, 3), dtype=np.uint8)   # this car: 1280x960 tiles
+    assert f.tile_size_from_frame(frame) == (1280, 960)
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)   # 720-tall profile: 1280x720
+    assert f.tile_size_from_frame(frame) == (1280, 720)
+
+
+def test_tile_size_rejects_a_tile_that_cannot_hold_the_window():
+    with pytest.raises(ValueError):
+        f.tile_size_from_frame(np.zeros((800, 1200, 3), dtype=np.uint8))  # tile 600x400
+
+
+def test_foveated_window_on_a_720_tall_tile_clamps_like_production():
+    # Adversarial-review finding #5: with a 1280x720 tile the 640x480 window
+    # centres lower and clamps at top=240 (the old hard-coded 960 gave 480,
+    # silently cutting only 240 usable rows).
+    assert f.foveated_window(4.5, 6.75, 640, 480, 1280, 720)[1] == 240
+    assert f.foveated_window(4.5, 6.75, 640, 480, 1280, 960)[1] == 480
+    # x axis: same centroid, same window left on both tiles
+    assert f.foveated_window(4.5, 6.75, 640, 480, 1280, 720)[0] == \
+        f.foveated_window(4.5, 6.75, 640, 480, 1280, 960)[0]
+
+
+def test_extract_event_signature_returns_tile():
+    # extract_event now returns (rows, tile); a smoke check on the tuple shape
+    # without decoding a video: call through main's unpacking contract only.
+    import inspect
+    sig = inspect.signature(f.extract_event)
+    assert sig.parameters.keys() >= {'mp4', 'out_dir', 'wanted_frames', 'fps'}

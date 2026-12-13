@@ -61,22 +61,15 @@ def unique_extras(report, candidate, group=d.GROUP_VEHICLE):
 
 
 def det_to_raw(det, quadrant):
-    """Production's dewarped-detection -> mosaic mapping, corners + bbox."""
-    strength = d.DEWARP_STRENGTH[quadrant]
-    if strength <= 0:
-        return det
-    off = d.dewarp_lut(strength, 320, 240)
-    src_y, src_x = off // (320 * 3), (off // 3) % 320
-    xs, ys = [], []
-    for xx, yy in ((det.x, det.y), (det.x + det.w, det.y),
-                   (det.x, det.y + det.h), (det.x + det.w, det.y + det.h)):
-        xx = min(max(int(xx), 0), 319)
-        yy = min(max(int(yy), 0), 239)
-        flat = yy * 320 + xx
-        xs.append(int(src_x[flat]))
-        ys.append(int(src_y[flat]))
-    return d.Detection(det.class_id, det.confidence, min(xs), min(ys),
-                       max(xs) - min(xs), max(ys) - min(ys))
+    """FisheyeDewarp.mapDetectionsToSource: production's dewarped->raw box mapping.
+
+    Exactly the call the engine makes after detect() on a dewarped crop: the
+    forward dewarp transform at the box's 4 corners + 4 edge midpoints, in
+    continuous coordinates, Math.round + clamps. Not the 4-corner LUT sampling
+    (quantized to pixel centers, corners only), which undersized boxes by up
+    to ~8% per axis on side cameras.
+    """
+    return d.map_detections_to_source([det], 320, 240, quadrant)[0]
 
 
 def motion_filter_pass(det, active_grid):

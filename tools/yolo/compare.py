@@ -88,19 +88,27 @@ def best_overlap_conf(det, candidates, min_iou):
 
 class Tally:
     def __init__(self):
-        self.ref = self.cand = self.matched = 0
+        self.ref = self.cand = 0
+        # Matched pairs are counted on EACH side's own bucket: a pair whose
+        # boxes land in different height buckets contributes matched_ref to
+        # the reference bucket and matched_cand to the candidate bucket, so
+        # misses = ref - matched_ref >= 0 and extras = cand - matched_cand
+        # in every bucket (adversarial-review finding #4).
+        self.matched_ref = self.matched_cand = 0
         self.conf_delta, self.ious, self.miss_best_conf = [], [], []
 
     def summary(self):
         def pct(num, den):
             return None if den == 0 else round(100.0 * num / den, 2)
-        union = self.ref + self.cand - self.matched
+        matched = min(self.matched_ref, self.matched_cand)  # pairs counted here
+        union = self.ref + self.cand - matched
         return {
-            'ref': self.ref, 'cand': self.cand, 'matched': self.matched,
-            'misses': self.ref - self.matched, 'extras': self.cand - self.matched,
-            'recall_vs_ref_pct': pct(self.matched, self.ref),
-            'precision_vs_ref_pct': pct(self.matched, self.cand),
-            'agreement_pct': pct(self.matched, union),
+            'ref': self.ref, 'cand': self.cand, 'matched': matched,
+            'matched_ref': self.matched_ref, 'matched_cand': self.matched_cand,
+            'misses': self.ref - self.matched_ref, 'extras': self.cand - self.matched_cand,
+            'recall_vs_ref_pct': pct(self.matched_ref, self.ref),
+            'precision_vs_ref_pct': pct(self.matched_cand, self.cand),
+            'agreement_pct': pct(matched, union),
             'conf_delta_median': round(float(np.median(self.conf_delta)), 4) if self.conf_delta else None,
             'conf_delta_mean': round(float(np.mean(self.conf_delta)), 4) if self.conf_delta else None,
             'iou_median': round(float(np.median(self.ious)), 3) if self.ious else None,
@@ -157,10 +165,15 @@ def compare(rows, ref_results, cand_results, min_iou):
                 tallies[(key, group)].cand += 1
         for ri, ci, overlap in pairs:
             group = d.class_group(ref[ri].class_id)
-            # a matched pair counts in the reference box's height bucket
-            for key in det_keys(keys, camera, ref[ri]):
+            ref_keys = det_keys(keys, camera, ref[ri])
+            cand_keys = det_keys(keys, camera, cand[ci])
+            for key in ref_keys:
+                tallies[(key, group)].matched_ref += 1
+            for key in cand_keys:
+                tallies[(key, group)].matched_cand += 1
+            # Pair-level stats are recorded once, on the reference box's buckets.
+            for key in ref_keys:
                 tally = tallies[(key, group)]
-                tally.matched += 1
                 tally.conf_delta.append(cand[ci].confidence - ref[ri].confidence)
                 tally.ious.append(overlap)
         for ri, det in enumerate(ref):
@@ -268,7 +281,10 @@ def main():
     report = {
         'reference': ref_name, 'crops': len(rows), 'min_iou': args.iou,
         'height_buckets': 'box height / 240: far < 0.15 <= mid < 0.35 <= close < 0.60 <= very_close; '
-                          'matches and misses use the reference box, candidate counts their own box',
+                          'every box counts in its own bucket and a matched pair contributes '
+                          'matched_ref to the reference bucket and matched_cand to the candidate '
+                          'bucket, so misses and extras never go negative (pair conf/IoU stats '
+                          'once, on the reference bucket)',
         'gates': {'conf': args.conf, 'min_rel_h': args.min_rel_h, 'classes': 'person,vehicle,bike'},
         'models': {name: {'path': m.path, 'input_wh': [m.input_w, m.input_h]} for name, m in models.items()},
         'mac_latency': {name: latency_summary(t) for name, t in timings.items()},

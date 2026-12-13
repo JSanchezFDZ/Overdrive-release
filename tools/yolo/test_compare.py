@@ -75,3 +75,48 @@ def test_compare_slices_by_reference_box_height():
     by_key = c.compare(rows, ref, cand, 0.5)['by_key']
     assert by_key['height:very_close']['person']['recall_vs_ref_pct'] == 100.0
     assert by_key['camera:left|height:mid']['person']['misses'] == 1
+
+
+def test_matched_pair_spanning_two_buckets_never_going_negative():
+    # Adversarial-review finding #4: a pair whose boxes land in different
+    # height buckets must not produce a phantom extra in one bucket and a
+    # phantom miss in the other. The Codex example: ref h=90 (close), cand
+    # h=80 (mid), IoU 0.889 -> matched.
+    rows = [{'crop': 'e1/0_front.png', 'event': 'e1', 'camera': 'front', 'mean_luma': 120}]
+    ref = [([det(0, 0.9, 0, 0, 100, 90)], [])]
+    cand = [([det(0, 0.8, 0, 0, 100, 80)], [])]
+    by_key = c.compare(rows, ref, cand, 0.5)['by_key']
+    close = by_key['height:close']['person']   # the reference box's bucket
+    mid = by_key['height:mid']['person']       # the candidate box's bucket
+    assert (close['ref'], close['cand'], close['matched_ref'], close['matched_cand']) == (1, 0, 1, 0)
+    assert (close['misses'], close['extras']) == (0, 0)
+    assert (mid['ref'], mid['cand'], mid['matched_ref'], mid['matched_cand']) == (0, 1, 0, 1)
+    assert (mid['misses'], mid['extras']) == (0, 0)
+    assert (close['recall_vs_ref_pct'], close['precision_vs_ref_pct']) == (100.0, None)
+    assert (mid['recall_vs_ref_pct'], mid['precision_vs_ref_pct']) == (None, 100.0)
+    # global slice still sees exactly one matched pair
+    alls = by_key['all']['person']
+    assert (alls['ref'], alls['cand'], alls['matched']) == (1, 1, 1)
+    assert alls['extras'] == 0 and alls['misses'] == 0
+
+
+def test_matched_pair_conf_stats_recorded_once():
+    # conf_delta/ious belong to the pair, not to each bucket: only the
+    # reference box's buckets carry them.
+    rows = [{'crop': 'e1/0_front.png', 'event': 'e1', 'camera': 'front', 'mean_luma': 120}]
+    ref = [([det(0, 0.9, 0, 0, 100, 90)], [])]
+    cand = [([det(0, 0.8, 0, 0, 100, 80)], [])]
+    by_key = c.compare(rows, ref, cand, 0.5)['by_key']
+    stats = [by_key[k]['person']['conf_delta_median'] for k in ('height:close', 'height:mid', 'all')]
+    assert stats == [-0.1, None, -0.1]  # conf only on the reference box's buckets
+    assert by_key['all']['person']['iou_median'] == 0.889
+
+
+def test_tally_equal_bucket_pair_keeps_legacy_matched():
+    # Same-bucket pair: matched_ref == matched_cand, matched (the legacy key)
+    # and the agreement math read exactly like the pre-fix counter.
+    t = c.Tally()
+    t.ref = t.cand = t.matched_ref = t.matched_cand = 1
+    s = t.summary()
+    assert (s['matched'], s['misses'], s['extras']) == (1, 0, 0)
+    assert s['agreement_pct'] == 100.0

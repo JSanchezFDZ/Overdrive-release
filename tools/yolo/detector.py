@@ -160,12 +160,53 @@ def dewarp_for_detector(crop_rgb: np.ndarray, quadrant: int):
     return flat[idx].reshape(h, w, 3)
 
 
-def letterbox_geometry(width: int, height: int, input_w: int, input_h: int = None) -> Letterbox:
-    """YoloDetector.letterboxGeometry; input_h defaults to input_w (the production square model).
+def map_box_to_source(x1, y1, x2, y2, w: int, h: int, quadrant: int):
+    """FisheyeDewarp.mapDetectionsToSource for one xyxy box: dewarped -> raw space.
 
-    A non-square model input is not supported by production (init() refuses it);
-    the same aspect-preserving fit is applied per axis to evaluate one offline.
+    The same forward sampling transform that built the dewarp LUT, evaluated
+    at the box's 4 corners + 4 edge midpoints (a radial transform's extremes
+    can lie mid-edge), then the bounding box of the mapped points. Continuous
+    coordinates -- NOT the LUT's quantized pixel centers -- and Java's
+    Math.round + clamps, in the Java float32 order.
     """
+    strength = DEWARP_STRENGTH[quadrant] if 0 <= quadrant < len(DEWARP_STRENGTH) else 0.0
+    if strength <= 0:
+        rx1, ry1 = int(x1), int(y1)
+        return rx1, ry1, max(0, int(x2) - rx1), max(0, int(y2) - ry1)
+    k1 = F32(0.30) * F32(strength)
+    k2 = F32(0.10) * F32(strength)
+    a2 = DEWARP_ASPECT * DEWARP_ASPECT
+    zoom = F32(1) + k1 * a2 + k2 * a2 * a2
+    mx, my = (F32(x1) + F32(x2)) * F32(0.5), (F32(y1) + F32(y2)) * F32(0.5)
+    pts = ((x1, y1), (x2, y1), (x1, y2), (x2, y2), (mx, y1), (mx, y2), (x1, my), (x2, my))
+    sxs, sys = [], []
+    for px, py in pts:
+        nx = (F32(px) / F32(w)) * F32(2) - F32(1)
+        nya = ((F32(py) / F32(h)) * F32(2) - F32(1)) * DEWARP_ASPECT
+        r2 = nx * nx + nya * nya
+        inv = F32(1) / (F32(1) + k1 * r2 + k2 * r2 * r2)
+        sxs.append(((nx * inv * zoom) * F32(0.5) + F32(0.5)) * F32(w))
+        sys.append((((nya * inv * zoom) / DEWARP_ASPECT) * F32(0.5) + F32(0.5)) * F32(h))
+    bx = _clamp(_java_round(min(sxs)), 0, w - 1)
+    by = _clamp(_java_round(min(sys)), 0, h - 1)
+    bw = _clamp(_java_round(max(sxs)) - bx, 0, w - bx)
+    bh = _clamp(_java_round(max(sys)) - by, 0, h - by)
+    return bx, by, bw, bh
+
+
+def map_detections_to_source(dets, w: int, h: int, quadrant: int) -> list:
+    """FisheyeDewarp.mapDetectionsToSource: dewarped-crop-space boxes -> raw space.
+
+    The engine calls this right after detect() whenever the detector input was
+    dewarped (SurveillanceEngineGpu A3), so downstream consumers (motion
+    filter, baseline, tracker, thumbnails) only ever see raw-space boxes.
+    """
+    return [Detection(det.class_id, det.confidence, *map_box_to_source(
+        det.x, det.y, det.x + det.w, det.y + det.h, w, h, quadrant)) for det in dets]
+
+
+def letterbox_geometry(width: int, height: int, input_w: int, input_h: int = None) -> Letterbox:
+    """YoloDetector.LetterboxGeometry.fit; input_h defaults to input_w for legacy square models."""
     input_h = input_w if input_h is None else input_h
     scale = min(F32(input_w) / F32(width), F32(input_h) / F32(height))
     content_w = _clamp(_java_round(F32(width) * scale), 1, input_w)
@@ -174,8 +215,13 @@ def letterbox_geometry(width: int, height: int, input_w: int, input_h: int = Non
 
 
 def needs_letterbox(width: int, height: int, input_w: int, input_h: int) -> bool:
-    """Production letterboxes any non-square crop for its square model (width != height)."""
-    return width * input_h != height * input_w
+    """YoloDetector.detect routing: letterbox unless the crop IS the model canvas.
+
+    Production routes on (width != inputWidth || height != inputHeight), so a
+    square source under a rectangular canvas (e.g. a 640x640 rollback asset
+    under the shipped 640x480 model) is padded, never stretched.
+    """
+    return width != input_w or height != input_h
 
 
 def _bilinear(rgb: np.ndarray, out_w: int, out_h: int) -> np.ndarray:

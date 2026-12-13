@@ -31,22 +31,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import detector as d  # noqa: E402
 from compare import Tally, best_overlap_conf, match  # noqa: E402
-from foveated import TILE_H, TILE_W  # noqa: E402
 
 GROUPS = (d.GROUP_PERSON, d.GROUP_VEHICLE, d.GROUP_BIKE)
 HEIGHT_BUCKETS = ((0.60, 'very_close'), (0.35, 'close'), (0.15, 'mid'), (0.0, 'far'))
 ARMS = ('today', 'cand')
 WIN_WH = {'today': (640, 640), 'cand': (640, 480)}
+DEFAULT_TILE = (1280, 960)
 
 
-def height_bucket(det):
-    """Same tiers as compare.py, on the crop-equivalent height (box_h / 960)."""
-    rel = det.h / TILE_H
+def height_bucket(det, tile_h):
+    """Same tiers as compare.py, on the crop-equivalent height (box_h / tile_h)."""
+    rel = det.h / tile_h
     return next(name for floor, name in HEIGHT_BUCKETS if rel >= floor)
 
 
-def det_keys(camera, det, light=None):
-    bucket = height_bucket(det)
+def det_keys(camera, det, tile_h, light=None):
+    bucket = height_bucket(det, tile_h)
     keys = ('all', f'camera:{camera}', f'height:{bucket}', f'camera:{camera}|height:{bucket}')
     return keys if light is None else (*keys, f'light:{light}')
 
@@ -55,39 +55,27 @@ def luma_bucket(mean_luma):
     return 'dark' if mean_luma < 60 else 'dim' if mean_luma < 110 else 'bright'
 
 
-def dewarp_coord_lut(quadrant):
-    """(src_y, src_x) coordinate LUTs of the native-resolution side-camera dewarp."""
-    strength = d.DEWARP_STRENGTH[quadrant]
-    if strength <= 0:
-        return None
-    off = d.dewarp_lut(strength, TILE_W, TILE_H)
-    return off // (TILE_W * 3), (off // 3) % TILE_W
-
-
-def truth_to_raw(boxes, quadrant):
+def truth_to_raw(boxes, quadrant, tile_w, tile_h):
     """teacher.py boxes (320x240 crop space, dewarped sides) -> RAW tile space.
 
-    Crop space scales back to the dewarped native tile by 4; side-camera boxes
-    then map through the dewarp LUT (dewarped -> raw) via their corners, which
-    is exact at the corners and takes the bounding box of the curved image.
+    Front/rear scale by tile/crop linearly. Side cameras scale the box into
+    the dewarped native tile and then apply the production dewarp-to-source
+    box mapping (FisheyeDewarp.mapDetectionsToSource: 4 corners + 4 edge
+    midpoints, continuous coordinates, Math.round + clamps) -- not the
+    4-corner LUT sampling, which undersized boxes by up to ~8% per axis.
     """
     out = []
-    lut = dewarp_coord_lut(quadrant)
+    sx, sy = tile_w / 320.0, tile_h / 240.0
     for cls, conf, x, y, w, h in boxes:
-        x1, y1, x2, y2 = x * 4, y * 4, (x + w) * 4, (y + h) * 4
-        if lut is None:
-            rx1, ry1, rx2, ry2 = x1, y1, x2, y2
+        if d.DEWARP_STRENGTH[quadrant] <= 0:
+            x1, y1 = int(x * sx), int(y * sy)
+            out.append(d.Detection(cls, conf, x1, y1,
+                                   max(0, int((x + w) * sx) - x1), max(0, int((y + h) * sy) - y1)))
         else:
-            src_y, src_x = lut
-            xs, ys = [], []
-            for xx, yy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
-                yy = min(max(int(yy), 0), TILE_H - 1)
-                xx = min(max(int(xx), 0), TILE_W - 1)
-                flat = yy * TILE_W + xx  # dewarp_lut is flat, output-raster order
-                ys.append(int(src_y[flat]))
-                xs.append(int(src_x[flat]))
-            rx1, rx2, ry1, ry2 = min(xs), max(xs), min(ys), max(ys)
-        out.append(d.Detection(cls, conf, int(rx1), int(ry1), int(rx2 - rx1), int(ry2 - ry1)))
+            x1, y1 = x * sx, y * sy
+            x2, y2 = (x + w) * sx, (y + h) * sy
+            bx, by, bw, bh = d.map_box_to_source(x1, y1, x2, y2, tile_w, tile_h, quadrant)
+            out.append(d.Detection(cls, conf, bx, by, bw, bh))
     return out
 
 
@@ -142,7 +130,8 @@ def main():
         if bgr is None:
             raise RuntimeError(f'cannot read {row["sample"]}')
         png = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        truth = [t for t in truth_to_raw(truth_boxes[row['sample']], row['quadrant'])
+        tile_w, tile_h = row.get('tile', DEFAULT_TILE)
+        truth = [t for t in truth_to_raw(truth_boxes[row['sample']], row['quadrant'], tile_w, tile_h)
                  if t.class_id in wanted]
         light = luma_bucket(row['mean_luma'])
         arm_dets = {}
@@ -166,24 +155,30 @@ def main():
             matched_cand = {ci for _, ci, _ in pairs}
             for t in gated:
                 group = d.class_group(t.class_id)
-                for key in det_keys(row['camera'], t, light):
+                for key in det_keys(row['camera'], t, tile_h, light):
                     tallies[arm][(key, group)].ref += 1
             for det in dets:
                 group = d.class_group(det.class_id)
-                for key in det_keys(row['camera'], det, light):
+                for key in det_keys(row['camera'], det, tile_h, light):
                     tallies[arm][(key, group)].cand += 1
             for ri, ci, overlap in pairs:
                 group = d.class_group(gated[ri].class_id)
-                for key in det_keys(row['camera'], gated[ri], light):
+                ref_keys = det_keys(row['camera'], gated[ri], tile_h, light)
+                cand_keys = det_keys(row['camera'], dets[ci], tile_h, light)
+                for key in ref_keys:
+                    tallies[arm][(key, group)].matched_ref += 1
+                for key in cand_keys:
+                    tallies[arm][(key, group)].matched_cand += 1
+                # Pair-level stats are recorded once, on the reference box's keys.
+                for key in ref_keys:
                     tally = tallies[arm][(key, group)]
-                    tally.matched += 1
                     tally.conf_delta.append(dets[ci].confidence - gated[ri].confidence)
                     tally.ious.append(overlap)
             for ri, t in enumerate(gated):
                 if ri in matched_ref:
                     continue
                 best = best_overlap_conf(t, dets, args.iou)
-                for key in det_keys(row['camera'], t, light):
+                for key in det_keys(row['camera'], t, tile_h, light):
                     tallies[arm][(key, d.class_group(t.class_id))].miss_best_conf.append(best)
 
         # window-geometry cost: ungated truth by centre, either window

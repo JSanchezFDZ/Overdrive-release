@@ -87,3 +87,18 @@ def test_detections_by_frame_does_not_mix_cameras():
     tracks = {'e/00001_front.png': [front], 'e/00001_right.png': [right], 'e/00002_right.png': [right]}
     by_frame = fp.detections_by_frame(tracks, rows, 1)
     assert by_frame == {1: [right], 2: [right]}
+
+
+def test_det_to_raw_matches_production_java_golden():
+    # The engine maps dewarped-space boxes back to raw mosaic space with
+    # FisheyeDewarp.mapDetectionsToSource (JVM-pinned in test_detector.py).
+    # Golden here for the (20,20,280,180) adversarial-review example the old
+    # 4-corner LUT sampling misread as (32,31,256,162).
+    raw = fp.det_to_raw(d.Detection(2, 0.9, 20, 20, 280, 180), 1)
+    assert (raw.x, raw.y, raw.w, raw.h) == (25, 17, 270, 188)
+
+
+def test_det_to_raw_front_camera_is_identity():
+    det = d.Detection(2, 0.9, 10, 20, 30, 40)
+    assert fp.det_to_raw(det, 0) == det
+    assert fp.det_to_raw(det, 2) == det
