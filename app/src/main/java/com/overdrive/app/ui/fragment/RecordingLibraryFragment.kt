@@ -26,6 +26,10 @@ import com.overdrive.app.ui.util.RecordingLibraryFilterState
 import com.overdrive.app.ui.util.RecordingsApiClient
 import com.overdrive.app.ui.util.SafeKeepClipClient
 import com.overdrive.app.ui.widget.AppToast
+import com.overdrive.app.BuildConfig
+import com.overdrive.app.ui.widget.LibraryLoadObservation
+import com.overdrive.app.ui.widget.LibraryLoadTrace
+import com.overdrive.app.ui.widget.RecordingLibraryList
 import com.overdrive.app.ui.widget.Skeleton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.overdrive.app.R
@@ -111,6 +115,7 @@ class RecordingLibraryFragment : Fragment() {
 
     private var appToast: AppToast? = null
     private var skeleton: Skeleton? = null
+    private var libraryLoadObservation: LibraryLoadObservation? = null
 
     private lateinit var recordingAdapter: RecordingAdapter
     private var sectionHeaderDecoration: RecordingSectionHeaderDecoration? = null
@@ -374,6 +379,7 @@ class RecordingLibraryFragment : Fragment() {
         appToast = AppToast(view)
         skeleton = Skeleton(view).apply { follow(R.id.initialLoadingContainer) }
         setupRecordingsList()
+        if (BuildConfig.LIBRARY_LOAD_TRACE) attachLibraryLoadObservation()
         restoreSelectionState(savedInstanceState)
 
         setupStorageDirectories()
@@ -582,6 +588,17 @@ class RecordingLibraryFragment : Fragment() {
     // -----------------------------------------------------------------
     // List
     // -----------------------------------------------------------------
+
+    private fun attachLibraryLoadObservation() {
+        val observation = LibraryLoadTrace.create() ?: return
+        libraryLoadObservation = observation
+        (recyclerRecordings as RecordingLibraryList).apply {
+            wantsRowDraw = { observation.wantsDraw(pagingState.generation) }
+            onRowDraw = { holder ->
+                observation.draw(pagingState.generation, recordingAdapter.matchesCommittedRow(holder))
+            }
+        }
+    }
 
     private fun setupRecordingsList() {
         val landscape =
@@ -963,6 +980,7 @@ class RecordingLibraryFragment : Fragment() {
      * with the new criteria.
      */
     private fun resetPaging() {
+        if (BuildConfig.LIBRARY_LOAD_TRACE) libraryLoadObservation?.close(LibraryLoadObservation.End.RESET)
         if (::recordingAdapter.isInitialized && recordingAdapter.selectMode) {
             if (allMatchingSelected) {
                 pendingSelectAll = true
@@ -1083,7 +1101,11 @@ class RecordingLibraryFragment : Fragment() {
         pagingState.currentFilter = filter
         pagingState.page = 1
         pagingState.loading = true
+        val observation = if (BuildConfig.LIBRARY_LOAD_TRACE) libraryLoadObservation else null
+        val attempt = observation?.start(pagingState.generation,
+            recordingAdapter.currentList.isNotEmpty() && recyclerRecordings.isShown)
         showFirstPageLoading()
+        if (attempt != null) observation?.shown(attempt, initialLoadingContainer?.isShown == true)
         val gen = pagingState.generation
         val pageNum = 1
         val pageSize = pagingState.pageSize
@@ -1097,15 +1119,18 @@ class RecordingLibraryFragment : Fragment() {
                 Log.w(TAG, "fetchRecordings page=1 threw: ${t.message}")
                 null
             }
+            val repliedAt = if (attempt != null) android.os.SystemClock.elapsedRealtimeNanos() else -1L
 
             activity?.runOnUiThread {
                 if (!isAdded || view == null) return@runOnUiThread
                 if (gen != pagingState.generation) return@runOnUiThread  // stale
                 pagingState.loading = false
+                observation?.reply(attempt, gen, repliedAt)
 
                 if (page == null) {
                     // Daemon unreachable → fallback to direct-FS scan.
-                    loadFallback()
+                    observation?.startFallback(attempt, gen)
+                    loadFallback(attempt)
                     return@runOnUiThread
                 }
 
@@ -1122,6 +1147,7 @@ class RecordingLibraryFragment : Fragment() {
                     // re-polls — worse than the misleading "No recordings" it
                     // replaced.
                     showIndexDownState()
+                    observation?.finish(attempt, gen, LibraryLoadObservation.End.INDEX_DOWN)
                     scheduleWarmupRetry(gen)
                     indexDownBackoffUsed = true
                     return@runOnUiThread
@@ -1139,6 +1165,7 @@ class RecordingLibraryFragment : Fragment() {
                 if (page.warming) {
                     // Show building-index skeleton; schedule a retry.
                     showWarmingState(page.warmingDone, page.warmingTotal)
+                    observation?.finish(attempt, gen, LibraryLoadObservation.End.WARMING)
                     scheduleWarmupRetry(gen)
                     return@runOnUiThread
                 }
@@ -1154,7 +1181,7 @@ class RecordingLibraryFragment : Fragment() {
                 // Server tells us totalPages directly — no need to guess.
                 pagingState.hasMore = pageNum < page.totalPages
                 eventList = page.group == "event"
-                renderRecordings(pagingState.accumulated.toList()) {
+                renderRecordings(pagingState.accumulated.toList(), attempt) {
                     if (scrollTopOnRender && view != null) recyclerRecordings.scrollToPosition(0)
                     scrollTopOnRender = false
                 }
@@ -1345,7 +1372,7 @@ class RecordingLibraryFragment : Fragment() {
      * a single non-paged list. Disables the scroll listener so spurious
      * "near end" triggers don't try to fetch.
      */
-    private fun loadFallback() {
+    private fun loadFallback(attempt: LibraryLoadObservation.Attempt?) {
         if (scanExecutor.isShutdown) return
         pagingState.fallbackActive = true
         pagingState.hasMore = false
@@ -1402,13 +1429,15 @@ class RecordingLibraryFragment : Fragment() {
                     )
                 }
 
+                val repliedAt = if (attempt != null) android.os.SystemClock.elapsedRealtimeNanos() else -1L
                 activity?.runOnUiThread {
                     if (!isAdded || view == null) return@runOnUiThread
                     if (gen != pagingState.generation) return@runOnUiThread
+                    if (BuildConfig.LIBRARY_LOAD_TRACE) libraryLoadObservation?.reply(attempt, gen, repliedAt, fallback = true)
                     pagingState.accumulated.clear()
                     pagingState.accumulated.addAll(recordings)
                     pagingState.totalCount = recordings.size
-                    renderRecordings(recordings)
+                    renderRecordings(recordings, attempt)
                     hideLoadStatus()
                 }
             } catch (e: Exception) {
@@ -1418,6 +1447,7 @@ class RecordingLibraryFragment : Fragment() {
                         return@runOnUiThread
                     }
                     showFatalLoadState()
+                    if (BuildConfig.LIBRARY_LOAD_TRACE) libraryLoadObservation?.finish(attempt, gen, LibraryLoadObservation.End.ERROR)
                 }
             }
         }
@@ -1425,8 +1455,11 @@ class RecordingLibraryFragment : Fragment() {
 
     private fun renderRecordings(
         recordings: List<RecordingFile>,
+        attempt: LibraryLoadObservation.Attempt? = null,
         onCommitted: (() -> Unit)? = null
     ) {
+        val observation = if (BuildConfig.LIBRARY_LOAD_TRACE) libraryLoadObservation else null
+        observation?.submit(attempt, pagingState.generation, recordings.size)
         currentList = recordings
 
         onListChanged?.invoke(recordings)
@@ -1464,6 +1497,7 @@ class RecordingLibraryFragment : Fragment() {
                 btnEmptyClearFilters?.visibility = View.GONE
             }
             recordingAdapter.submitList(emptyList()) {
+                observation?.commit(attempt, pagingState.generation)
                 onRenderedListCommitted()
                 onCommitted?.invoke()
             }
@@ -1473,6 +1507,7 @@ class RecordingLibraryFragment : Fragment() {
             emptyStateContainer?.visibility = View.GONE
             tvEmptyState.visibility = View.GONE
             recordingAdapter.submitList(recordings) {
+                observation?.commit(attempt, pagingState.generation)
                 // After the diff applies, the decoration reads `currentList`
                 // and re-paints sections.
                 recyclerRecordings.invalidateItemDecorations()
@@ -2258,6 +2293,14 @@ class RecordingLibraryFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        if (BuildConfig.LIBRARY_LOAD_TRACE && libraryLoadObservation != null) {
+            (recyclerRecordings as RecordingLibraryList).apply {
+                wantsRowDraw = null
+                onRowDraw = null
+            }
+            libraryLoadObservation?.close(LibraryLoadObservation.End.DESTROYED)
+            libraryLoadObservation = null
+        }
         sectionHeaderDecoration?.let { recyclerRecordings.removeItemDecoration(it) }
         sectionHeaderDecoration = null
         if (pagingScrollListenerAttached) {

@@ -559,6 +559,7 @@ android {
         // OFF/empty by default (release/debug); braveheart flips them on. Restored from
         // the working build's generated BuildConfig (default-config fields).
         buildConfigField("boolean", "LOG_CAPTURE", "false")
+        buildConfigField("boolean", "LIBRARY_LOAD_TRACE", "false")
         buildConfigField("String", "SOURCE_SHA", "\"$sourceSha\"")
         buildConfigField("String", "PRIVATE_SHA", "\"$privateSha\"")
         // #1700: VLESS proxy credentials (Safe-encrypted) come only from the private overlay's
@@ -646,6 +647,8 @@ android {
             buildConfigField("String", "UPDATE_CHANNEL", "\"alpha\"")
         }
         debug {
+            buildConfigField("boolean", "LIBRARY_LOAD_TRACE",
+                (providers.gradleProperty("libraryLoadTrace").orNull == "true").toString())
             isMinifyEnabled = false
             // lv2-contribcore: the contributor key when it is set up locally (see contributorSigning above)
             if (contributorSigning) signingConfig = signingConfigs.getByName("contributor")
@@ -660,6 +663,8 @@ android {
         // calls survive R8 regardless of DaemonLogConfig flags.
         create("braveheart") {
             initWith(getByName("release"))
+            buildConfigField("boolean", "LIBRARY_LOAD_TRACE",
+                (providers.gradleProperty("libraryLoadTrace").orNull == "true").toString())
             // initWith copies release's proguardFiles (which may include strip-logs).
             // Reset and re-add ONLY the base rules — WITHOUT strip-logs — so logging
             // survives R8 in braveheart. (proguard-rules.pro has no log-stripping rules.)

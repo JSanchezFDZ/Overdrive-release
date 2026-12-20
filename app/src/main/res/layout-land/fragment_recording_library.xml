@@ -17,7 +17,7 @@
             android:layout_height="0dp"
             android:layout_weight="1">
 
-            <androidx.recyclerview.widget.RecyclerView
+            <com.overdrive.app.ui.widget.RecordingLibraryList
                 android:id="@+id/recyclerRecordings"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"

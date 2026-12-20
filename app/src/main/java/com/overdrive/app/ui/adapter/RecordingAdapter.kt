@@ -24,6 +24,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.color.MaterialColors
 import com.overdrive.app.ui.model.RecordingFile
+import com.overdrive.app.BuildConfig
 import com.overdrive.app.R
 import com.overdrive.app.ui.util.RecordingUiText
 import com.overdrive.app.ui.util.SafeKeepClipClient
@@ -311,7 +312,9 @@ class RecordingAdapter(
     }
     
     override fun onBindViewHolder(holder: RecordingViewHolder, position: Int) {
-        holder.bind(getItem(position))
+        val recording = getItem(position)
+        holder.bind(recording)
+        if (BuildConfig.LIBRARY_LOAD_TRACE) holder.observedBoundRow = recording
     }
 
     override fun onBindViewHolder(
@@ -328,12 +331,20 @@ class RecordingAdapter(
         super.onBindViewHolder(holder, position, payloads)
     }
 
+    internal fun matchesCommittedRow(holder: RecyclerView.ViewHolder): Boolean {
+        if (holder !is RecordingViewHolder || holder.bindingAdapter !== this) return false
+        val bound = holder.observedBoundRow ?: return false
+        return currentList.getOrNull(holder.bindingAdapterPosition) == bound
+    }
+
     override fun onViewRecycled(holder: RecordingViewHolder) {
+        if (BuildConfig.LIBRARY_LOAD_TRACE) holder.observedBoundRow = null
         holder.recycle()
         super.onViewRecycled(holder)
     }
     
     inner class RecordingViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        internal var observedBoundRow: RecordingFile? = null
         private val card: MaterialCardView? = itemView as? MaterialCardView
         private val activeIndicator: View? = itemView.findViewById(R.id.activeIndicator)
         private val ivThumbnail: ImageView = itemView.findViewById(R.id.ivThumbnail)
